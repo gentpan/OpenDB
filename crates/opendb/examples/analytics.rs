@@ -256,7 +256,7 @@ fn main() -> Result<()> {
         value: Operand::Literal(Value::Integer(97)),
     });
     let after_write = db.query(&changed, &[], QueryOptions::default())?;
-    assert_eq!(after_write.access_path, AccessPath::HeapScan);
+    assert_eq!(after_write.access_path, snapshot_group.access_path);
     println!(
         "{{\"grouped\":{},\"column\":{},\"empty\":{},\"planned_group\":{},\"planned_lookup\":{},\"planned_order\":{},\"snapshot_group\":{},\"snapshot_order\":{},\"after_write\":{}}}",
         rows_json(&grouped),
