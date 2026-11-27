@@ -1,0 +1,91 @@
+name: Rust checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            toolchain: stable
+          - os: macos-latest
+            toolchain: stable
+          - os: ubuntu-latest
+            toolchain: '1.89.0'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal --component rustfmt --component clippy
+      - name: Compiler identity
+        run: rustc +${{ matrix.toolchain }} --version --verbose
+      - name: Formatting
+        run: cargo +${{ matrix.toolchain }} fmt --all -- --check
+      - name: Vendored source integrity
+        run: |
+          python3 tests/compatibility/check_vendor.py
+          python3 tests/compatibility/check_lz4_vendor.py
+      - name: Lints
+        run: cargo +${{ matrix.toolchain }} clippy --workspace --all-targets --locked --offline -- -D warnings
+      - name: Tests including crash subprocesses
+        run: cargo +${{ matrix.toolchain }} test --workspace --locked --offline
+      - name: Release build
+        run: cargo +${{ matrix.toolchain }} build --workspace --release --locked --offline
+      - name: Analytics correctness against SQLite
+        run: |
+          cargo +${{ matrix.toolchain }} build -p opendb --example analytics --locked --offline
+          python3 tests/differential/sqlite_analytics.py
+      - name: SQL text correctness against SQLite
+        run: |
+          cargo +${{ matrix.toolchain }} build -p opendb --example sql_runner --locked --offline
+          python3 tests/differential/sqlite_sql.py
+          python3 tests/differential/sqlite_sql.py --prepared
+          python3 tests/differential/sqlite_sql.py --stream
+          python3 tests/differential/sqlite_sql.py --prepared --stream
+          python3 tests/differential/sqlite_sql.py --stream --spill
+          python3 tests/differential/sqlite_sql.py --prepared --stream --spill
+      - name: Stateful SQL mutations against SQLite
+        run: python3 tests/differential/sqlite_stateful.py --seeds 20261112 --rounds 8
+      - name: CLI SQL and JSON
+        run: |
+          cargo +${{ matrix.toolchain }} build -p opendb-cli --locked --offline
+          python3 tests/cli/check_cli.py
+      - name: C ABI integration
+        run: |
+          cargo +${{ matrix.toolchain }} build -p opendb-ffi --locked --offline
+          python3 tests/ffi/check_c_abi.py
+      - name: Random process crash recovery
+        run: |
+          cargo +${{ matrix.toolchain }} build -p opendb --example crash_workload --locked --offline
+          python3 tests/recovery/random_crash.py --rounds 12 --seed 20261111
+  node-sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: ['22', '24']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Node-API source integrity
+        run: node bindings/node/verify-vendor.cjs
+      - name: SDK formatting and lints
+        run: |
+          cargo +stable fmt --manifest-path bindings/node/Cargo.toml -- --check
+          cargo +stable clippy --manifest-path bindings/node/Cargo.toml --all-targets --locked --offline --no-deps -- -D warnings
+      - name: Build native SDK and test actual Node runtime
+        run: |
+          node bindings/node/build.cjs
+          node --expose-gc --test tests/bindings/node.test.cjs

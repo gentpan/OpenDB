@@ -1,0 +1,13 @@
+/target/
+/vendor/*/target/
+/vendor/*/Cargo.lock
+/bindings/node/target/
+/bindings/node/opendb.node
+/bindings/node/node_modules/
+**/__pycache__/
+*.odb
+*.odb-wal
+*.odb-lock
+
+/dist/
+/benchmarks/results/

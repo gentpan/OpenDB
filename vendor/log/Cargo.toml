@@ -1,0 +1,31 @@
+# Offline runtime profile. Original upstream manifest: Cargo.toml.upstream.
+[package]
+name = "log"
+version = "0.4.35"
+edition = "2021"
+rust-version = "1.71.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rust-lang/log"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+max_level_off = []
+max_level_error = []
+max_level_warn = []
+max_level_info = []
+max_level_debug = []
+max_level_trace = []
+release_max_level_off = []
+release_max_level_error = []
+release_max_level_warn = []
+release_max_level_info = []
+release_max_level_debug = []
+release_max_level_trace = []
+
+[lints.rust]
+unexpected_cfgs = "allow"

@@ -1,0 +1,17 @@
+[package]
+name = "opendb-node"
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "opendb_node"
+crate-type = ["cdylib"]
+
+[dependencies]
+opendb = { path = "../../crates/opendb" }
+napi-sys = { path = "vendor/napi-sys", default-features = false, features = ["napi8"] }
+
+[workspace]
+exclude = ["vendor/napi-sys"]

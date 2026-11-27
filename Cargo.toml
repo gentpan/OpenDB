@@ -1,0 +1,30 @@
+[workspace]
+members = ["crates/opendb-common", "crates/opendb-wal", "crates/opendb-storage", "crates/opendb-row", "crates/opendb-catalog", "crates/opendb-index", "crates/opendb-column", "crates/opendb-executor", "crates/opendb-planner", "crates/opendb-sql", "crates/opendb", "crates/opendb-cli", "crates/opendb-ffi"]
+resolver = "3"
+exclude = ["vendor/sqlparser", "vendor/log", "vendor/lz4_flex"]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+
+[workspace.dependencies]
+opendb-common = { path = "crates/opendb-common" }
+opendb-storage = { path = "crates/opendb-storage" }
+opendb-row = { path = "crates/opendb-row" }
+opendb-catalog = { path = "crates/opendb-catalog" }
+opendb-wal = { path = "crates/opendb-wal" }
+opendb-index = { path = "crates/opendb-index" }
+opendb-column = { path = "crates/opendb-column" }
+opendb-executor = { path = "crates/opendb-executor" }
+opendb-planner = { path = "crates/opendb-planner" }
+opendb-sql = { path = "crates/opendb-sql" }
+sqlparser = { path = "vendor/sqlparser", default-features = false, features = ["std"] }
+opendb = { path = "crates/opendb" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"

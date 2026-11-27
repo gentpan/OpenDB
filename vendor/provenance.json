@@ -1,0 +1,380 @@
+{
+  "upstream": {
+    "sqlparser": {
+      "version": "0.64.0",
+      "tree_sha": "8a176d98b37b361084c11f1b466fc3746c696594",
+      "repository": "apache/datafusion-sqlparser-rs"
+    },
+    "log": {
+      "version": "0.4.35",
+      "tree_sha": "75fcb86da1cce3b9476c58c911482ec43ec235f4",
+      "repository": "rust-lang/log"
+    }
+  },
+  "files": [
+    {
+      "crate": "sqlparser",
+      "path": "Cargo.toml",
+      "sha": "97b4612c3ddb2da8837be7e4bb8b5dcde63f5459",
+      "size": 2704
+    },
+    {
+      "crate": "sqlparser",
+      "path": "LICENSE.TXT",
+      "sha": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+      "size": 10847
+    },
+    {
+      "crate": "sqlparser",
+      "path": "NOTICE.TXT",
+      "sha": "04bd9504bbd3d2bbb47e2db38394b48d1a180a59",
+      "size": 184
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/comments.rs",
+      "sha": "6b562b10d3e0ddccc9a54587c331b0a14c607771",
+      "size": 15788
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/data_type.rs",
+      "sha": "acb1b2ab9c1038c315b10dcfe348006f0f61408f",
+      "size": 52444
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/dcl.rs",
+      "sha": "3fc6f0c89b91e860e094232f0b9c8e30e69f4982",
+      "size": 31486
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/ddl.rs",
+      "sha": "4348ab8cad80fc249875d6be87e158bcb898a225",
+      "size": 260757
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/dml.rs",
+      "sha": "f394db268611cb916348d81010b1fbe66e35874a",
+      "size": 36598
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/helpers/attached_token.rs",
+      "sha": "6b930b5132d6b2e09481c4d29ef6e1fb68d32b83",
+      "size": 4136
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/helpers/key_value_options.rs",
+      "sha": "2aa59d9d7c621adbb6a3aa6bfb3c0fd0094be783",
+      "size": 4212
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/helpers/mod.rs",
+      "sha": "344895dc1598bc2361eb931ed91fdc90af58f04b",
+      "size": 1284
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/helpers/stmt_create_database.rs",
+      "sha": "e524228dee6e2d5693035aef3c4cf78f96845420",
+      "size": 13984
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/helpers/stmt_create_table.rs",
+      "sha": "4ab9ac2c135175330b62c86e9c0ed17c2c61f6b5",
+      "size": 29377
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/helpers/stmt_data_loading.rs",
+      "sha": "5e997bac70eba794ec2fa66f58013152908473f5",
+      "size": 5495
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/mod.rs",
+      "sha": "473b11a37b00685e614aa4d773fc946ed095a317",
+      "size": 462918
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/operator.rs",
+      "sha": "f2c8454f34430c15c121e48d664c4e0ca052baa3",
+      "size": 17910
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/query.rs",
+      "sha": "e2364dbe9a390954a4c48415eb8fd93975a8785c",
+      "size": 161170
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/spans.rs",
+      "sha": "f7ec8386a334f635dbd451268505008a3a369140",
+      "size": 124529
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/table_constraints.rs",
+      "sha": "a1749278b702e087565158525037086697dbefed",
+      "size": 29649
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/trigger.rs",
+      "sha": "8c189a3378a3a59e77ba02f6fde191f57738737b",
+      "size": 7018
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/value.rs",
+      "sha": "5b05af694c0bac83d24fe095939663ad9fcce4fb",
+      "size": 28907
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/ast/visitor.rs",
+      "sha": "c78ff2bfb9daa6640709543f6c299ffc4ec8dc02",
+      "size": 51496
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/ansi.rs",
+      "sha": "edc616b7040ae0893da909b69446754bf2eac4e1",
+      "size": 1773
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/bigquery.rs",
+      "sha": "8c3adde9de1618dab9e8dba9f79db40a5748808b",
+      "size": 6654
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/clickhouse.rs",
+      "sha": "e670db211cfca2cb87af68cef1563cb2c1dab42f",
+      "size": 7148
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/databricks.rs",
+      "sha": "d660cec9eb642d1c0baf2d24e3753273db9f9f56",
+      "size": 5219
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/duckdb.rs",
+      "sha": "130f34dea12a6c54c5c2c31faec583b61e490adc",
+      "size": 5191
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/generic.rs",
+      "sha": "84a2a537881f0e33399ee5f7ed6e089c8073cefc",
+      "size": 8023
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/hive.rs",
+      "sha": "e80bc75d2bab992d484f34eb3ef2adc3fd23cdda",
+      "size": 4441
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/mod.rs",
+      "sha": "22e3fa367a7b44ae74049a244df64069b3def813",
+      "size": 97077
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/mssql.rs",
+      "sha": "98f660d7e249a30e70b19fdf019fd6bd08ea6c0d",
+      "size": 13667
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/mysql.rs",
+      "sha": "95bd27168e72248709bcffb9d471efc376e9e9c2",
+      "size": 9097
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/oracle.rs",
+      "sha": "40c91cea35163622f43f1eb4740bb39bd263de52",
+      "size": 3822
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/postgresql.rs",
+      "sha": "361396b5febcd83e33267abd906cb400b6c45364",
+      "size": 18160
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/redshift.rs",
+      "sha": "e20867cf4b5b636e7be47e4fe1bf2c6b61b10ec2",
+      "size": 6567
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/snowflake.rs",
+      "sha": "dc462f5ba2b049050a2015f4df9a58b248c1f583",
+      "size": 74899
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/spark.rs",
+      "sha": "c3f369cfbf37965cd0a452f0cb3702bf1f83c6e3",
+      "size": 5102
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/sqlite.rs",
+      "sha": "0124f1f6450c01081f7ef00005444eb7121d2acf",
+      "size": 13114
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/dialect/teradata.rs",
+      "sha": "c8470cb642558ccecc8f3a00059486919928b018",
+      "size": 4485
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/display_utils.rs",
+      "sha": "b58ff081a51dd32dcd8c91434b0f56cb7e2acc71",
+      "size": 5851
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/keywords.rs",
+      "sha": "4a2fbca68165cfee250d3387bcb62fd35fd20928",
+      "size": 22539
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/lib.rs",
+      "sha": "5f62e86eca6ad83ef1873d19094a34f1cbf00ae5",
+      "size": 5925
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/parser/alter.rs",
+      "sha": "0396ed871ad4ff49628a8e7330c1ece758d19bb7",
+      "size": 21209
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/parser/merge.rs",
+      "sha": "79a77df9d95c94053582f8364fc34644c9d0ac17",
+      "size": 11122
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/parser/mod.rs",
+      "sha": "1d6cc534176dc5e73d6e0e26910bf3a83170e84a",
+      "size": 942051
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/test_utils.rs",
+      "sha": "aba2836b25d693e1954d045d13c00e694773a90f",
+      "size": 17926
+    },
+    {
+      "crate": "sqlparser",
+      "path": "src/tokenizer.rs",
+      "sha": "02a54f08ff0641f19c0f7b4b158ef8051b7adcfd",
+      "size": 201228
+    },
+    {
+      "crate": "log",
+      "path": "Cargo.toml",
+      "sha": "b4785d000bde91041b1bcb055a41f71acd40c83d",
+      "size": 2625
+    },
+    {
+      "crate": "log",
+      "path": "LICENSE-APACHE",
+      "sha": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+      "size": 10847
+    },
+    {
+      "crate": "log",
+      "path": "LICENSE-MIT",
+      "sha": "39d4bdb5acd313c1a92dbeaa1c379aaf0596a315",
+      "size": 1071
+    },
+    {
+      "crate": "log",
+      "path": "README.md",
+      "sha": "f97a8d2a0ae4a4a8f1a385c25db3d1b9b9aef821",
+      "size": 5425
+    },
+    {
+      "crate": "log",
+      "path": "src/__private_api.rs",
+      "sha": "09e7a7ed624f739e5a3897b6ae0d4f39fac240e3",
+      "size": 3720
+    },
+    {
+      "crate": "log",
+      "path": "src/kv/error.rs",
+      "sha": "7efa5af3612605c4479ed9f8f53d14a32f6ca2b9",
+      "size": 2339
+    },
+    {
+      "crate": "log",
+      "path": "src/kv/key.rs",
+      "sha": "ae44fbba1ddf3084b74085919b620e11a8c364c5",
+      "size": 4777
+    },
+    {
+      "crate": "log",
+      "path": "src/kv/mod.rs",
+      "sha": "dff2179e0e66cfaa83ba659444d6e30bb7969e1d",
+      "size": 7943
+    },
+    {
+      "crate": "log",
+      "path": "src/kv/source.rs",
+      "sha": "a9c6b437bbbcbaf95f34ef6c647f6593a5985df0",
+      "size": 13562
+    },
+    {
+      "crate": "log",
+      "path": "src/kv/value.rs",
+      "sha": "6991e38958198bff373e1ae27276508bb04ace79",
+      "size": 43640
+    },
+    {
+      "crate": "log",
+      "path": "src/lib.rs",
+      "sha": "7934c8d10940f2a88b4c6c12e61014dce36c88ff",
+      "size": 66240
+    },
+    {
+      "crate": "log",
+      "path": "src/macros.rs",
+      "sha": "1e766997bd7c23abfb81a26364afa5a1dff13368",
+      "size": 18783
+    },
+    {
+      "crate": "log",
+      "path": "src/serde.rs",
+      "sha": "f664756f353488d890251d92c5eb5be02953e217",
+      "size": 12647
+    }
+  ],
+  "build_manifests": {
+    "sqlparser/Cargo.toml": "80a371baa52de600c0d7cc3b1a19da19b78174fdd9e732887d450d29ee4c3164",
+    "log/Cargo.toml": "1804360ea8d44348be0059d7a7eb5f9d74b8a2e28228f4be3ef2dbc1d02398f4"
+  }
+}

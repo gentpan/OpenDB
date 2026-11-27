@@ -1,0 +1,27 @@
+[package]
+name = "napi-sys"
+version = "3.4.1"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+build = "build.rs"
+
+[features]
+default = []
+napi1 = []
+napi2 = ["napi1"]
+napi3 = ["napi2"]
+napi4 = ["napi3"]
+napi5 = ["napi4"]
+napi6 = ["napi5"]
+napi7 = ["napi6"]
+napi8 = ["napi7"]
+napi9 = ["napi8"]
+napi10 = ["napi9"]
+dyn-symbols = []
+experimental = []
+
+[lints.rust]
+unexpected_cfgs = "allow"
+
+[workspace]

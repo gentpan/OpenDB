@@ -1,0 +1,47 @@
+name: Reliability stress
+on:
+  schedule:
+    - cron: '27 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  recovery:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Official source integrity
+        run: |
+          python3 tests/compatibility/check_vendor.py
+          python3 tests/compatibility/check_lz4_vendor.py
+      - name: Unit, integration and deterministic crash boundaries
+        run: cargo +stable test --workspace --locked --offline
+      - name: Build release drivers
+        run: cargo +stable build --workspace --examples --release --locked --offline
+      - name: Random real-process crash recovery
+        run: python3 tests/recovery/random_crash.py --profile release --rounds 200 --seed 20261127
+      - name: SQL correctness including external aggregation
+        run: |
+          python3 tests/differential/sqlite_sql.py target/release/examples/sql_runner
+          python3 tests/differential/sqlite_sql.py target/release/examples/sql_runner --prepared
+          python3 tests/differential/sqlite_sql.py target/release/examples/sql_runner --stream
+          python3 tests/differential/sqlite_sql.py target/release/examples/sql_runner --prepared --stream
+          python3 tests/differential/sqlite_sql.py target/release/examples/sql_runner --stream --spill
+          python3 tests/differential/sqlite_sql.py target/release/examples/sql_runner --prepared --stream --spill
+      - name: Stateful SQL mutations, snapshots and reopen
+        run: python3 tests/differential/sqlite_stateful.py target/release/examples/sql_runner
+      - name: High-cardinality multipass external aggregation
+        run: >-
+          python3 tests/differential/sqlite_stateful.py target/release/examples/sql_runner
+          --rows 5000 --rounds 8 --seeds 20261115
+          --modes stream-spill stream-prepared-spill

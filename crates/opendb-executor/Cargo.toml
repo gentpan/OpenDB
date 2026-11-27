@@ -1,0 +1,13 @@
+[package]
+name = "opendb-executor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+opendb-common.workspace = true
+opendb-column.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "opendb-sql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+opendb-common.workspace = true
+opendb-catalog.workspace = true
+opendb-planner.workspace = true
+opendb-executor.workspace = true
+sqlparser.workspace = true
+
+[lints]
+workspace = true

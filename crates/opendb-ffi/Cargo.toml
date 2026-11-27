@@ -1,0 +1,19 @@
+[package]
+name = "opendb-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+opendb.workspace = true
+
+# Unsafe is confined to the foreign-memory boundary. All other crates forbid it.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"

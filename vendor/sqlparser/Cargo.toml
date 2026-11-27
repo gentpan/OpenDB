@@ -1,0 +1,21 @@
+# Offline runtime profile. Original upstream manifest: Cargo.toml.upstream.
+[package]
+name = "sqlparser"
+version = "0.64.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/apache/datafusion-sqlparser-rs"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+log = { path = "../log", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = "allow"

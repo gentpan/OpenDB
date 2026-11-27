@@ -1,0 +1,15 @@
+{
+  "name": "@opendb/node",
+  "version": "0.1.0-alpha.1",
+  "description": "Experimental direct Node-API binding for OpenDB's Rust engine",
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node build.cjs",
+    "test": "node --expose-gc --test ../../tests/bindings/node.test.cjs",
+    "verify-vendor": "node verify-vendor.cjs"
+  },
+  "files": ["index.cjs", "index.d.ts", "worker.cjs", "opendb.node", "README.md", "LICENSE", "vendor/provenance.json", "vendor/napi-sys/LICENSE"]
+}

@@ -1,0 +1,111 @@
+{
+  "repository": "https://github.com/PSeitz/lz4_flex",
+  "upstream_version": "0.14.0",
+  "source_kind": "GitHub main tree snapshot, not a verified crates.io release",
+  "tree_sha": "0c027fd21e7e3545c5b409f11699ac0c6a680111",
+  "files": [
+    {
+      "path": "Cargo.toml.upstream",
+      "upstream_path": "Cargo.toml",
+      "git_blob_sha1": "bd37fcf769a9ad1caf7ffb2b63b8e42a0ee5cd8a",
+      "size": 2039
+    },
+    {
+      "path": "LICENSE",
+      "upstream_path": "LICENSE",
+      "git_blob_sha1": "0037a72c88ca37e45accec2a6fedb3e566adbbcc",
+      "size": 1079
+    },
+    {
+      "path": "README.md",
+      "upstream_path": "README.md",
+      "git_blob_sha1": "d74cdff584b2f814b6bad58852b55ec8b1aec1dc",
+      "size": 5757
+    },
+    {
+      "path": "SECURITY.md",
+      "upstream_path": "SECURITY.md",
+      "git_blob_sha1": "c089973ebf34f0b22bc0e50bfcd88f1d4e935980",
+      "size": 309
+    },
+    {
+      "path": "src/block/compress.rs",
+      "upstream_path": "src/block/compress.rs",
+      "git_blob_sha1": "aebb97b5d6d213f5307754359fe89a5d3af80f0e",
+      "size": 39146
+    },
+    {
+      "path": "src/block/decompress.rs",
+      "upstream_path": "src/block/decompress.rs",
+      "git_blob_sha1": "4dd2cfc8c2463ee6d8839bb7d0c57f3877c1927e",
+      "size": 24567
+    },
+    {
+      "path": "src/block/decompress_safe.rs",
+      "upstream_path": "src/block/decompress_safe.rs",
+      "git_blob_sha1": "7c7835120f32f29dcd8be699f8ccd8c029bd137e",
+      "size": 18508
+    },
+    {
+      "path": "src/block/hashtable.rs",
+      "upstream_path": "src/block/hashtable.rs",
+      "git_blob_sha1": "36947fc6a59721d06689a1a75c4d5e8a4ec146ba",
+      "size": 5718
+    },
+    {
+      "path": "src/block/mod.rs",
+      "upstream_path": "src/block/mod.rs",
+      "git_blob_sha1": "00b80a05d813b9aa641368ad4592c5a6b964ec3a",
+      "size": 6203
+    },
+    {
+      "path": "src/fastcpy.rs",
+      "upstream_path": "src/fastcpy.rs",
+      "git_blob_sha1": "20652a6cbfeaef274f2e698d1e0f1ea55c9c9602",
+      "size": 4069
+    },
+    {
+      "path": "src/fastcpy_unsafe.rs",
+      "upstream_path": "src/fastcpy_unsafe.rs",
+      "git_blob_sha1": "8e4b30002be7b19e20e6cdebcafc5ce9badf885b",
+      "size": 5006
+    },
+    {
+      "path": "src/frame/compress.rs",
+      "upstream_path": "src/frame/compress.rs",
+      "git_blob_sha1": "76a7f0d5632e2f1f23c7c6d1cac413b2ffdaaa78",
+      "size": 18983
+    },
+    {
+      "path": "src/frame/decompress.rs",
+      "upstream_path": "src/frame/decompress.rs",
+      "git_blob_sha1": "30859f53014ba5d821d4665e9260e39b22214787",
+      "size": 17575
+    },
+    {
+      "path": "src/frame/header.rs",
+      "upstream_path": "src/frame/header.rs",
+      "git_blob_sha1": "c63aecae874d9badd1bfeeda114ecf0b5d9aad34",
+      "size": 14554
+    },
+    {
+      "path": "src/frame/mod.rs",
+      "upstream_path": "src/frame/mod.rs",
+      "git_blob_sha1": "08c0bc6fd11d053b46143e96d6dfd3c2740760c2",
+      "size": 3564
+    },
+    {
+      "path": "src/lib.rs",
+      "upstream_path": "src/lib.rs",
+      "git_blob_sha1": "82536ffde7b192b120598bd57aa20c28c0c00a9f",
+      "size": 5390
+    },
+    {
+      "path": "src/sink.rs",
+      "upstream_path": "src/sink.rs",
+      "git_blob_sha1": "063b9428b06f6832909ae140ad97a9f6748a72bb",
+      "size": 10410
+    }
+  ],
+  "offline_manifest_sha256": "830f3abb0a86a7b20b1755cb5ba4093d1f3f7cd73835be5cbf6dae3ed076db9f"
+}

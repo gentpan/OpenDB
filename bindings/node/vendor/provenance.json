@@ -1,0 +1,57 @@
+{
+  "repository": "napi-rs/napi-rs",
+  "tree_sha": "cda88ea649a2e182e0b6f7ec9cb8a6db7758b47d",
+  "version": "3.4.1",
+  "profile": "Unix direct linking, napi8, dyn-symbols disabled; libloading is not compiled on this supported profile",
+  "files": [
+    {
+      "path": "LICENSE",
+      "upstream_path": "LICENSE",
+      "sha": "7fe7e35eff46457f65a4e30a717fada632de9e03",
+      "size": 2138
+    },
+    {
+      "path": "Cargo.toml.upstream",
+      "upstream_path": "crates/sys/Cargo.toml",
+      "sha": "c178f801165e4e23f77a1d0e86578781fb27a899",
+      "size": 707
+    },
+    {
+      "path": "build.rs",
+      "upstream_path": "crates/sys/build.rs",
+      "sha": "eb97fb10e23cf00854a99867810b898163e8c028",
+      "size": 633
+    },
+    {
+      "path": "src/functions.rs",
+      "upstream_path": "crates/sys/src/functions.rs",
+      "sha": "6039578f3ec76bfaf494be63b1afba6059dc191f",
+      "size": 28830
+    },
+    {
+      "path": "src/lib.rs",
+      "upstream_path": "crates/sys/src/lib.rs",
+      "sha": "9decf36294c125dd38669ed4fde1b7316a774d63",
+      "size": 4077
+    },
+    {
+      "path": "src/types.rs",
+      "upstream_path": "crates/sys/src/types.rs",
+      "sha": "36f155a085909abca4b50f23206c874016738ba9",
+      "size": 8978
+    },
+    {
+      "path": "src/wasi_heap_sync.rs",
+      "upstream_path": "crates/sys/src/wasi_heap_sync.rs",
+      "sha": "771d6fd8f2010c539b9d5bf8aad2daf72f3d06a3",
+      "size": 6276
+    },
+    {
+      "path": "src/wasi_thread_crash.rs",
+      "upstream_path": "crates/sys/src/wasi_thread_crash.rs",
+      "sha": "84c950e809a53a8464c0a90d406cb38df3981535",
+      "size": 3983
+    }
+  ],
+  "profile_manifest_sha256": "ddebf5c6000e5dc0eacd987ce84c8f30588494db09d1e9f636303a6bf39227d1"
+}

@@ -1,0 +1,28 @@
+# Offline block-only build manifest. Original upstream manifest is preserved in
+# Cargo.toml.upstream; all Rust source files are byte-identical to provenance.json.
+[package]
+name = "lz4_flex"
+version = "0.14.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+repository = "https://github.com/PSeitz/lz4_flex"
+description = "Vendored official lz4_flex source, offline safe block-only build"
+autotests = false
+
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[features]
+default = ["std", "safe-encode", "safe-decode", "checked-decode"]
+std = ["alloc"]
+alloc = []
+safe-encode = []
+safe-decode = []
+checked-decode = []
+nightly = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)', 'cfg(miri)', 'cfg(feature, values("frame"))'] }

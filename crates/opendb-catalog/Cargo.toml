@@ -1,0 +1,15 @@
+[package]
+name = "opendb-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+opendb-common.workspace = true
+opendb-storage.workspace = true
+opendb-row.workspace = true
+opendb-index.workspace = true
+
+[lints]
+workspace = true

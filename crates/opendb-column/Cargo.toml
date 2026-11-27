@@ -1,0 +1,14 @@
+[package]
+name = "opendb-column"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+opendb-common.workspace = true
+opendb-storage.workspace = true
+lz4_flex = { path = "../../vendor/lz4_flex", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+
+[lints]
+workspace = true

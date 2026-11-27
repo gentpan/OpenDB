@@ -1,0 +1,20 @@
+[package]
+name = "opendb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+opendb-common.workspace = true
+opendb-storage.workspace = true
+opendb-row.workspace = true
+opendb-catalog.workspace = true
+opendb-index.workspace = true
+opendb-column.workspace = true
+opendb-executor.workspace = true
+opendb-planner.workspace = true
+opendb-sql.workspace = true
+
+[lints]
+workspace = true
