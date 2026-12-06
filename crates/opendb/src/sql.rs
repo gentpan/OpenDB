@@ -309,6 +309,9 @@ impl Database {
             let rep = self.export_database_dir(&dir, fmt)?;
             return Ok(crate::io_formats::export::export_statement_result(&rep));
         }
+        if let Some(res) = crate::lifecycle::try_execute_pragma_sql(self, sql, parameters)? {
+            return Ok(res);
+        }
         if let Some(res) =
             crate::lifecycle::try_execute_lifecycle_sql(self, sql, parameters, options)?
         {

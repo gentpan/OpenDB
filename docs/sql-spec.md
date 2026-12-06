@@ -164,3 +164,12 @@ SQL 集成测试覆盖参数、类型、极值、Unicode/BLOB、语句保存点�
 - **现代分析与 DDL**：支持 `INNER/LEFT/RIGHT/FULL/CROSS/SEMI/ANTI JOIN`（含 `USING`、`NATURAL`）、`WITH RECURSIVE`、集合运算 `INTERSECT [ALL]` / `EXCEPT [ALL]`、窗口函数 `RANK`/`DENSE_RANK`/`NTILE`/`LAG`/`LEAD`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE` 与显式帧 `ROWS/RANGE/GROUPS`、`GROUP BY ALL`/`ORDER BY ALL`、`QUALIFY`、`DISTINCT ON`、`CREATE/DROP VIEW`、`CTAS`、`SAVEPOINT`/`RELEASE`/`ROLLBACK TO` 与 `EXPLAIN [ANALYZE]`。扩展关系路径现已接通外部磁盘溢写，在配置 `SpillOptions` 后可将大表 `ORDER BY`、`GROUP BY`、`DISTINCT` 与 `Grace Hash Join` 分区溢写至受配额约束的临时目录。
 - **Zero-ETL 文件直查与 SQLite 迁移**：支持免建表 `FROM 'data.parquet'`（及通配 glob）、`read_parquet(...)`、`read_csv(...)`、`read_csv_auto(...)`、`read_json(...)`、`read_ndjson(...)`、`read_sqlite(path, table)`，以及双向 `COPY ... TO/FROM`（CSV/TSV/JSON/NDJSON/Parquet，支持 `uncompressed` / `snappy` / `lz4_raw`）。
 - **Okapi BM25 全文检索**：通过 `CALL create_fts_index(table, id_col, text_col...)` 与 `CALL drop_fts_index(table)` 在原生隐藏 `__opendb_fts_*` 表维护分词倒排索引；通过表函数 `fts_search(table, query, k1 := 1.2, b := 0.75, conjunctive := false)` 返回 `(doc_id, score)`。索引在 `INSERT`/`UPDATE`/`DELETE`/`COPY FROM`/`DROP TABLE` 及显式事务、Savepoint/Rollback 中保持原子同步。
+
+## 耐久性与缓存 PRAGMA 控制（2026-12-06 v2）
+
+为便于 SQLite 应用无缝平滑迁移与按业务场景平衡耐久性与吞吐量，新增一组真实的会话级 `PRAGMA` 控制指令（亦可通过 `OpenOptions::sync_mode(SyncMode)` 与 `Database::{sync_mode, set_sync_mode, set_cache_pages}` 编程配置）：
+
+- `PRAGMA synchronous [= FULL | NORMAL | OFF | EXTRA | 2 | 1 | 0 | 3]`：默认 `2`（`FULL`）。禁止在活动事务中切换。
+- `PRAGMA fullfsync [= ON | OFF | 1 | 0 | TRUE | FALSE]`（及 `PRAGMA checkpoint_fullfsync`）：默认 `1`（开启）。在 macOS 上结合 `FULL` 时调硬件级 `F_FULLFSYNC`（对应 `SyncMode::Full`）；关闭后改为标准 POSIX `fsync()`（`SyncMode::Fsync`）；`synchronous=NORMAL` 跳过每次提交 WAL 刷盘并在 checkpoint 时执行全量 `F_FULLFSYNC`（`SyncMode::Normal`）。
+- `PRAGMA cache_size [= <pages> | <-KiB>]`：读写 B-Tree/行堆原始页缓存容量（默认 `1024` 页 = `4 MiB`，支持 SQLite 负 KiB 惯例，如 `-65536` 表示 `64 MiB` = `16,384` 页）。
+- `PRAGMA journal_mode [= WAL]`（固定返回 `'wal'`）、`PRAGMA wal_autocheckpoint`、`PRAGMA wal_checkpoint[(TRUNCATE|FULL|RESTART|PASSIVE)]`（执行真实 `Storage::checkpoint`）及 `PRAGMA foreign_keys`（强制外键校验，只读返回 `1` 或接受 `ON`）。

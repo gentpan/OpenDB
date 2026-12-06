@@ -37,7 +37,7 @@ pub use opendb_planner::{
 pub use opendb_row::{HeapBoundary, MAX_LOGICAL_RECORD, RecordId};
 use opendb_storage::Storage;
 pub use opendb_storage::{
-    DatabaseInfo, EncryptionKey, MAX_PAYLOAD, PAGE_SIZE, Page, PageStore, StorageOptions,
+    DatabaseInfo, EncryptionKey, MAX_PAYLOAD, PAGE_SIZE, Page, PageStore, StorageOptions, SyncMode,
 };
 pub use query::{PointRow, QueryOptions, QueryResult, SingleRowResult};
 pub use spill::SpillOptions;
@@ -48,7 +48,7 @@ use transaction::{Changes, Pending, View};
 
 const DEFAULT_COLUMN_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ENV_COLUMN_CACHE_MB: usize = 16_384;
-const DEFAULT_PAGE_CACHE_PAGES: usize = 64;
+const DEFAULT_PAGE_CACHE_PAGES: usize = 1024;
 
 /// Configuration options for opening or creating an OpenDB database.
 #[derive(Clone, Debug, Default)]
@@ -57,6 +57,7 @@ pub struct OpenOptions {
     pub column_cache_bytes: Option<usize>,
     pub busy_timeout: std::time::Duration,
     pub encryption: Option<EncryptionKey>,
+    pub sync_mode: SyncMode,
 }
 
 impl OpenOptions {
@@ -89,6 +90,11 @@ impl OpenOptions {
         self
     }
 
+    pub fn sync_mode(mut self, sync_mode: SyncMode) -> Self {
+        self.sync_mode = sync_mode;
+        self
+    }
+
     fn resolved_cache_pages(&self) -> usize {
         self.cache_pages.unwrap_or(DEFAULT_PAGE_CACHE_PAGES)
     }
@@ -99,8 +105,9 @@ impl OpenOptions {
     }
 
     fn storage_options(&self) -> StorageOptions {
-        let mut opts =
-            StorageOptions::new(self.resolved_cache_pages()).with_busy_timeout(self.busy_timeout);
+        let mut opts = StorageOptions::new(self.resolved_cache_pages())
+            .with_busy_timeout(self.busy_timeout)
+            .with_sync_mode(self.sync_mode);
         if let Some(key) = &self.encryption {
             opts = opts.with_encryption(key.clone());
         }
@@ -142,6 +149,8 @@ pub struct Database {
     pub(crate) db_path: Option<std::path::PathBuf>,
     pub(crate) open_options: OpenOptions,
     pub(crate) attached: BTreeMap<String, lifecycle::AttachedDatabase>,
+    pub(crate) sync_level: u8,
+    pub(crate) fullfsync_enabled: bool,
 }
 
 impl Database {
@@ -170,6 +179,12 @@ impl Database {
         open_options: OpenOptions,
     ) -> Self {
         let column_cache_bytes = open_options.resolved_column_cache_bytes();
+        let (sync_level, fullfsync_enabled) = match storage.sync_mode() {
+            SyncMode::Off => (0, true),
+            SyncMode::Normal => (1, true),
+            SyncMode::Fsync => (2, false),
+            SyncMode::Full => (2, true),
+        };
         Self {
             storage,
             catalog,
@@ -190,6 +205,8 @@ impl Database {
             db_path,
             open_options,
             attached: BTreeMap::new(),
+            sync_level,
+            fullfsync_enabled,
         }
     }
 
@@ -346,6 +363,8 @@ impl Database {
             db_path: None,
             open_options: self.open_options.clone(),
             attached: BTreeMap::new(),
+            sync_level: self.sync_level,
+            fullfsync_enabled: self.fullfsync_enabled,
         })
     }
     pub fn in_transaction(&self) -> bool {
@@ -443,6 +462,49 @@ impl Database {
     pub fn set_column_cache_budget(&mut self, bytes: usize) {
         self.column_cache = column_cache::ColumnCache::new(bytes);
         self.point_plan_cache = None;
+    }
+
+    /// Returns the active commit/WAL synchronization policy.
+    #[inline]
+    pub fn sync_mode(&self) -> SyncMode {
+        self.storage.sync_mode()
+    }
+
+    /// Configures commit/WAL synchronization policy at runtime.
+    pub fn set_sync_mode(&mut self, mode: SyncMode) {
+        let (level, fullfsync) = match mode {
+            SyncMode::Off => (0, true),
+            SyncMode::Normal => (1, true),
+            SyncMode::Fsync => (2, false),
+            SyncMode::Full => (2, true),
+        };
+        self.sync_level = level;
+        self.fullfsync_enabled = fullfsync;
+        self.storage.set_sync_mode(mode);
+        self.open_options.sync_mode = mode;
+    }
+
+    #[inline]
+    pub(crate) fn apply_sync_policy(&mut self) {
+        let mode = match self.sync_level {
+            0 => SyncMode::Off,
+            1 => SyncMode::Normal,
+            _ => {
+                if self.fullfsync_enabled {
+                    SyncMode::Full
+                } else {
+                    SyncMode::Fsync
+                }
+            }
+        };
+        self.storage.set_sync_mode(mode);
+        self.open_options.sync_mode = mode;
+    }
+
+    /// Resizes the raw B-Tree/heap page cache (in 4 KiB pages).
+    pub fn set_cache_pages(&mut self, pages: usize) {
+        self.storage.set_cache_pages(pages);
+        self.open_options.cache_pages = Some(pages);
     }
     #[inline]
     pub(crate) fn invalidate_metadata_caches(&mut self) {

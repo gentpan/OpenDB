@@ -271,6 +271,7 @@ fn swap_db_file_atomically(
     db.storage = storage;
     db.catalog = catalog;
     db.open_options = new_opts;
+    db.apply_sync_policy();
     db.reset_runtime_caches();
     Ok(())
 }
@@ -1037,4 +1038,247 @@ pub(crate) fn try_execute_lifecycle_sql(
     }
 
     Ok(None)
+}
+
+fn pragma_row(col: &str, data_type: DataType, val: Value) -> StatementResult {
+    StatementResult {
+        columns: vec![OutputColumn {
+            name: col.into(),
+            data_type,
+            nullable: false,
+        }],
+        rows: vec![vec![val]],
+        affected_rows: 0,
+        access_path: None,
+    }
+}
+
+fn parse_pragma_bool(raw: &str) -> Result<bool> {
+    let clean = raw.trim().trim_matches('\'').trim_matches('"');
+    if clean.eq_ignore_ascii_case("on")
+        || clean.eq_ignore_ascii_case("true")
+        || clean.eq_ignore_ascii_case("yes")
+        || clean == "1"
+    {
+        Ok(true)
+    } else if clean.eq_ignore_ascii_case("off")
+        || clean.eq_ignore_ascii_case("false")
+        || clean.eq_ignore_ascii_case("no")
+        || clean == "0"
+    {
+        Ok(false)
+    } else {
+        Err(Error::Invalid(format!(
+            "invalid boolean PRAGMA value: {raw}"
+        )))
+    }
+}
+
+pub(crate) fn try_execute_pragma_sql(
+    db: &mut Database,
+    sql: &str,
+    parameters: &[Value],
+) -> Result<Option<StatementResult>> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let Some(rest) = strip_leading_kw(trimmed, "PRAGMA") else {
+        return Ok(None);
+    };
+    if !parameters.is_empty() {
+        return Err(Error::Invalid(
+            "PRAGMA does not accept bind parameters".into(),
+        ));
+    }
+    let body = rest.trim();
+    if body.is_empty() {
+        return Err(Error::Invalid("expected PRAGMA name".into()));
+    }
+
+    let (raw_name, arg) = if let Some(eq) = body.find('=') {
+        (&body[..eq], Some(body[eq + 1..].trim()))
+    } else if let Some(lp) = body.find('(') {
+        let Some(rp) = body.strip_suffix(')') else {
+            return Err(Error::Invalid("unclosed PRAGMA argument list".into()));
+        };
+        (&body[..lp], Some(rp[lp + 1..].trim()))
+    } else {
+        (body, None)
+    };
+
+    let name_clean = raw_name.trim();
+    let name = name_clean
+        .strip_prefix("main.")
+        .or_else(|| name_clean.strip_prefix("MAIN."))
+        .unwrap_or(name_clean)
+        .to_ascii_lowercase();
+
+    match name.as_str() {
+        "synchronous" => match arg {
+            None => Ok(Some(pragma_row(
+                "synchronous",
+                DataType::Integer,
+                Value::Integer(i64::from(db.sync_level)),
+            ))),
+            Some(v) => {
+                if db.in_transaction() {
+                    return Err(Error::Invalid(
+                        "cannot change PRAGMA synchronous inside an active transaction".into(),
+                    ));
+                }
+                let clean = v.trim().trim_matches('\'').trim_matches('"');
+                let level = if clean.eq_ignore_ascii_case("off") || clean == "0" {
+                    0u8
+                } else if clean.eq_ignore_ascii_case("normal") || clean == "1" {
+                    1u8
+                } else if clean.eq_ignore_ascii_case("full")
+                    || clean.eq_ignore_ascii_case("extra")
+                    || clean == "2"
+                    || clean == "3"
+                {
+                    2u8
+                } else {
+                    return Err(Error::Invalid(format!(
+                        "unsupported PRAGMA synchronous value: {v}"
+                    )));
+                };
+                db.sync_level = level;
+                db.apply_sync_policy();
+                Ok(Some(StatementResult::default()))
+            }
+        },
+        "fullfsync" | "checkpoint_fullfsync" => match arg {
+            None => Ok(Some(pragma_row(
+                &name,
+                DataType::Integer,
+                Value::Integer(i64::from(db.fullfsync_enabled)),
+            ))),
+            Some(v) => {
+                if db.in_transaction() {
+                    return Err(Error::Invalid(
+                        "cannot change PRAGMA fullfsync inside an active transaction".into(),
+                    ));
+                }
+                db.fullfsync_enabled = parse_pragma_bool(v)?;
+                db.apply_sync_policy();
+                Ok(Some(StatementResult::default()))
+            }
+        },
+        "cache_size" => match arg {
+            None => Ok(Some(pragma_row(
+                "cache_size",
+                DataType::Integer,
+                Value::Integer(db.storage.cache_pages() as i64),
+            ))),
+            Some(v) => {
+                let raw: i64 = v
+                    .trim()
+                    .trim_matches('\'')
+                    .parse()
+                    .map_err(|_| Error::Invalid(format!("invalid PRAGMA cache_size: {v}")))?;
+                let pages = if raw < 0 {
+                    let kib = raw.unsigned_abs();
+                    let bytes = kib.saturating_mul(1024);
+                    usize::try_from(bytes.div_ceil(opendb_storage::PAGE_SIZE as u64))
+                        .unwrap_or(1_048_576)
+                } else {
+                    usize::try_from(raw).unwrap_or(1_048_576)
+                }
+                .min(1_048_576);
+                db.set_cache_pages(pages);
+                Ok(Some(StatementResult::default()))
+            }
+        },
+        "journal_mode" => match arg {
+            None => Ok(Some(pragma_row(
+                "journal_mode",
+                DataType::Text,
+                Value::Text("wal".into()),
+            ))),
+            Some(v) => {
+                let clean = v.trim().trim_matches('\'').trim_matches('"');
+                if clean.eq_ignore_ascii_case("wal") {
+                    Ok(Some(pragma_row(
+                        "journal_mode",
+                        DataType::Text,
+                        Value::Text("wal".into()),
+                    )))
+                } else {
+                    Err(Error::Unsupported(
+                        "OpenDB only supports WAL journal_mode".into(),
+                    ))
+                }
+            }
+        },
+        "wal_autocheckpoint" => match arg {
+            None => Ok(Some(pragma_row(
+                "wal_autocheckpoint",
+                DataType::Integer,
+                Value::Integer(0),
+            ))),
+            Some(v) => {
+                let _: i64 = v.trim().trim_matches('\'').parse().map_err(|_| {
+                    Error::Invalid(format!("invalid PRAGMA wal_autocheckpoint: {v}"))
+                })?;
+                Ok(Some(StatementResult::default()))
+            }
+        },
+        "wal_checkpoint" => {
+            if let Some(v) = arg {
+                let clean = v.trim().trim_matches('\'').trim_matches('"');
+                if !clean.is_empty()
+                    && !clean.eq_ignore_ascii_case("passive")
+                    && !clean.eq_ignore_ascii_case("full")
+                    && !clean.eq_ignore_ascii_case("restart")
+                    && !clean.eq_ignore_ascii_case("truncate")
+                {
+                    return Err(Error::Invalid(format!(
+                        "unsupported PRAGMA wal_checkpoint mode: {v}"
+                    )));
+                }
+            }
+            db.storage.checkpoint()?;
+            Ok(Some(StatementResult {
+                columns: vec![
+                    OutputColumn {
+                        name: "busy".into(),
+                        data_type: DataType::Integer,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        name: "log".into(),
+                        data_type: DataType::Integer,
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        name: "checkpointed".into(),
+                        data_type: DataType::Integer,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![vec![
+                    Value::Integer(0),
+                    Value::Integer(0),
+                    Value::Integer(0),
+                ]],
+                affected_rows: 0,
+                access_path: None,
+            }))
+        }
+        "foreign_keys" => match arg {
+            None => Ok(Some(pragma_row(
+                "foreign_keys",
+                DataType::Integer,
+                Value::Integer(1),
+            ))),
+            Some(v) => {
+                if parse_pragma_bool(v)? {
+                    Ok(Some(StatementResult::default()))
+                } else {
+                    Err(Error::Unsupported(
+                        "OpenDB always enforces schema foreign keys".into(),
+                    ))
+                }
+            }
+        },
+        _ => Err(Error::Unsupported(format!("unsupported PRAGMA: {name}"))),
+    }
 }

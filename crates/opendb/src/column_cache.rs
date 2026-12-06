@@ -173,6 +173,8 @@ impl ColumnCache {
         self.used -= entry.charge;
         self.free.push(slot);
     }
+    const POINT_PROMOTION_HITS: u8 = 8;
+
     /// Promote a cold segment into `ColumnCache` only after repeated point lookups
     /// so sparse random PK reads keep zero-allocation O(1) lookup while hot checks
     /// (`db.check()` / dense point loops) reuse decoded batches.
@@ -185,7 +187,28 @@ impl ColumnCache {
         }
         let hits = self.point_hits.entry(identity).or_insert(0);
         *hits = hits.saturating_add(1);
-        *hits >= 24
+        *hits >= Self::POINT_PROMOTION_HITS
+    }
+    #[inline]
+    pub fn has_entry(&self, identity: Identity) -> bool {
+        self.index.contains_key(&identity)
+    }
+    #[inline]
+    pub fn with_covered_batch<R>(
+        &self,
+        identity: Identity,
+        req: &[bool],
+        f: impl FnOnce(&ColumnBatch) -> Result<R>,
+    ) -> Option<Result<R>> {
+        let slot = self.index.get(&identity).copied()?;
+        let batch = match &self.slots[slot].as_ref().expect("live slot").payload {
+            Payload::Decoded(batch) | Payload::Canonical(batch) => batch.as_ref(),
+        };
+        if batch.covers(req) {
+            Some(f(batch))
+        } else {
+            None
+        }
     }
     pub fn covers(&self, identity: Identity, req: &[bool]) -> bool {
         let Some(slot) = self.index.get(&identity).copied() else {
@@ -678,14 +701,14 @@ mod analytics_cache_tests {
     fn point_lookup_promotion_requires_threshold_hits_and_resets_on_evict_or_clear() {
         let mut cache = ColumnCache::new(64 * 1024);
         let id = (7, 11 | opendb_column::COLD_RECORD_FLAG);
-        for _ in 0..23 {
+        for _ in 0..(ColumnCache::POINT_PROMOTION_HITS - 1) {
             assert!(!cache.should_promote_point_lookup(id));
         }
         assert!(cache.should_promote_point_lookup(id));
         assert!(cache.should_promote_point_lookup(id));
 
         cache.evict_identity(id);
-        for _ in 0..23 {
+        for _ in 0..(ColumnCache::POINT_PROMOTION_HITS - 1) {
             assert!(!cache.should_promote_point_lookup(id));
         }
         assert!(cache.should_promote_point_lookup(id));

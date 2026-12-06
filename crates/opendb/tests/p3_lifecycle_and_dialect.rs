@@ -717,3 +717,94 @@ fn dialect_sugar_exclude_summarize_mysql_upserts_and_functions() {
         .rows;
     assert_eq!(gc, vec![vec![Value::Text("t1-up|t1|t5|new6|rep2".into())]]);
 }
+
+#[test]
+fn pragma_sync_mode_and_cache_size_roundtrip() {
+    use opendb::SyncMode;
+
+    let dir = TempDir::new("pragma_sync");
+    let db_path = dir.path.join("pragma.odb");
+
+    let mut db = Database::create(&db_path).unwrap();
+    assert_eq!(db.sync_mode(), SyncMode::Full);
+    assert_eq!(
+        db.execute("PRAGMA journal_mode", &[]).unwrap().rows,
+        vec![vec![Value::Text("wal".into())]]
+    );
+    assert_eq!(
+        db.execute("PRAGMA synchronous", &[]).unwrap().rows,
+        vec![vec![Value::Integer(2)]]
+    );
+    assert_eq!(
+        db.execute("PRAGMA fullfsync", &[]).unwrap().rows,
+        vec![vec![Value::Integer(1)]]
+    );
+
+    db.execute("CREATE TABLE kv(id BIGINT PRIMARY KEY, v TEXT)", &[])
+        .unwrap();
+
+    // Switch to SQLite-Default equivalent (synchronous=FULL, fullfsync=OFF) -> SyncMode::Fsync
+    db.execute("PRAGMA fullfsync = OFF", &[]).unwrap();
+    assert_eq!(db.sync_mode(), SyncMode::Fsync);
+    assert_eq!(
+        db.execute("PRAGMA fullfsync", &[]).unwrap().rows,
+        vec![vec![Value::Integer(0)]]
+    );
+    db.execute("INSERT INTO kv VALUES (1, 'fsync')", &[])
+        .unwrap();
+
+    // Switch to SQLite WAL normal equivalent -> SyncMode::Normal
+    db.execute("PRAGMA synchronous = NORMAL", &[]).unwrap();
+    assert_eq!(db.sync_mode(), SyncMode::Normal);
+    assert_eq!(
+        db.execute("PRAGMA synchronous", &[]).unwrap().rows,
+        vec![vec![Value::Integer(1)]]
+    );
+    db.execute("INSERT INTO kv VALUES (2, 'normal')", &[])
+        .unwrap();
+
+    // Switch to synchronous=OFF -> SyncMode::Off
+    db.execute("PRAGMA synchronous = OFF", &[]).unwrap();
+    assert_eq!(db.sync_mode(), SyncMode::Off);
+    db.execute("INSERT INTO kv VALUES (3, 'off')", &[]).unwrap();
+
+    // Cache sizing with SQLite negative -KiB convention
+    db.execute("PRAGMA cache_size = -65536", &[]).unwrap();
+    assert_eq!(
+        db.execute("PRAGMA cache_size", &[]).unwrap().rows,
+        vec![vec![Value::Integer(16384)]]
+    );
+    db.execute("PRAGMA cache_size = 512", &[]).unwrap();
+    assert_eq!(
+        db.execute("PRAGMA cache_size", &[]).unwrap().rows,
+        vec![vec![Value::Integer(512)]]
+    );
+
+    // Toggling durability inside an active transaction is rejected
+    db.begin().unwrap();
+    assert!(db.execute("PRAGMA synchronous = FULL", &[]).is_err());
+    assert!(db.execute("PRAGMA fullfsync = ON", &[]).is_err());
+    db.rollback().unwrap();
+
+    // WAL checkpoint + reopen under full durability verifies persisted rows
+    db.execute("PRAGMA synchronous = FULL", &[]).unwrap();
+    db.execute("PRAGMA fullfsync = ON", &[]).unwrap();
+    assert_eq!(db.sync_mode(), SyncMode::Full);
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)", &[]).unwrap();
+    db.close().unwrap();
+
+    let mut reopened = Database::open(&db_path).unwrap();
+    reopened.check().unwrap();
+    assert_eq!(
+        reopened
+            .execute("SELECT id, v FROM kv ORDER BY id", &[])
+            .unwrap()
+            .rows,
+        vec![
+            vec![Value::Integer(1), Value::Text("fsync".into())],
+            vec![Value::Integer(2), Value::Text("normal".into())],
+            vec![Value::Integer(3), Value::Text("off".into())],
+        ]
+    );
+    reopened.close().unwrap();
+}

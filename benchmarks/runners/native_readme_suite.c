@@ -13,6 +13,10 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#ifndef DB_SYNC_MODE
+#define DB_SYNC_MODE 0
+#endif
+
 #if defined(DB_OPENDB)
 #include "opendb.h"
 typedef struct { odb_database *db; } Db;
@@ -20,18 +24,23 @@ typedef struct { odb_statement *stmt; } Stmt;
 #ifndef OPENDB_VERSION_STR
 #define OPENDB_VERSION_STR "0.1.0-alpha.1"
 #endif
-#define ENGINE "OpenDB"
+#if DB_SYNC_MODE == 2
+#define ENGINE "OpenDB-Normal"
+#elif DB_SYNC_MODE == 1
+#define ENGINE "OpenDB-Fsync"
+#else
+#define ENGINE "OpenDB-Full"
+#endif
 #elif defined(DB_SQLITE)
 #include "sqlite3.h"
 typedef struct { sqlite3 *db; } Db;
 typedef struct { sqlite3_stmt *stmt; } Stmt;
-#ifndef SQLITE_FULLFSYNC_VAL
-#define SQLITE_FULLFSYNC_VAL 1
-#endif
-#if SQLITE_FULLFSYNC_VAL
-#define ENGINE "SQLite-FullFsync"
-#else
+#if DB_SYNC_MODE == 2
+#define ENGINE "SQLite-Normal"
+#elif DB_SYNC_MODE == 1
 #define ENGINE "SQLite-Default"
+#else
+#define ENGINE "SQLite-FullFsync"
 #endif
 #elif defined(DB_DUCKDB)
 #include "duckdb.h"
@@ -225,28 +234,28 @@ static void fill_odb(odb_result *result, Rows *out) {
     uint64_t changed = 0;
     odb_check_ok(odb_result_shape(result, &out->rows, &out->columns, &changed));
     require(out->rows <= MAX_ROWS && out->columns <= MAX_COLS, "OpenDB result exceeds row bounds");
+    size_t ncells = out->rows * out->columns;
+    if (ncells == 0) return;
+    odb_value vals[MAX_ROWS * MAX_COLS];
+    odb_check_ok(odb_result_values(result, 0, out->rows, vals, ncells));
     for (size_t r = 0; r < out->rows; r++) {
-        odb_row *row = NULL;
-        odb_check_ok(odb_result_row(result, r, &row));
         for (size_t c = 0; c < out->columns; c++) {
-            odb_value v = {0};
-            odb_check_ok(odb_row_value(row, c, &v));
+            const odb_value *v = &vals[r * out->columns + c];
             Cell x = cell_null();
-            if (v.tag == ODB_INTEGER) {
-                x = cell_int(v.integer);
-            } else if (v.tag == ODB_FLOAT) {
-                x = cell_int((int64_t)v.floating);
-            } else if (v.tag == ODB_TEXT) {
-                require(v.len < sizeof(x.text), "OpenDB text exceeds 95 bytes");
+            if (v->tag == ODB_INTEGER) {
+                x = cell_int(v->integer);
+            } else if (v->tag == ODB_FLOAT) {
+                x = cell_int((int64_t)v->floating);
+            } else if (v->tag == ODB_TEXT) {
+                require(v->len < sizeof(x.text), "OpenDB text exceeds 95 bytes");
                 x.tag = 2;
-                memcpy(x.text, v.data, v.len);
-                x.text[v.len] = '\0';
-            } else if (v.tag != ODB_NULL) {
+                memcpy(x.text, v->data, v->len);
+                x.text[v->len] = '\0';
+            } else if (v->tag != ODB_NULL) {
                 fail("unsupported OpenDB column tag");
             }
             out->cells[r][c] = x;
         }
-        odb_check_ok(odb_row_free(row));
     }
 }
 
@@ -365,19 +374,40 @@ static void open_db(Db *db, const char *path, int create) {
     } else {
         odb_check_ok(odb_open(path, &db->db));
     }
+    exec_sql(db, "PRAGMA journal_mode=WAL", NULL);
+#if DB_SYNC_MODE == 2
+    exec_sql(db, "PRAGMA synchronous=NORMAL", NULL);
+    exec_sql(db, "PRAGMA fullfsync=OFF", NULL);
+    exec_sql(db, "PRAGMA checkpoint_fullfsync=OFF", NULL);
+#elif DB_SYNC_MODE == 1
+    exec_sql(db, "PRAGMA synchronous=FULL", NULL);
+    exec_sql(db, "PRAGMA fullfsync=OFF", NULL);
+    exec_sql(db, "PRAGMA checkpoint_fullfsync=OFF", NULL);
+#else
+    exec_sql(db, "PRAGMA synchronous=FULL", NULL);
+    exec_sql(db, "PRAGMA fullfsync=ON", NULL);
+    exec_sql(db, "PRAGMA checkpoint_fullfsync=ON", NULL);
+#endif
+    exec_sql(db, "PRAGMA wal_autocheckpoint=0", NULL);
+    exec_sql(db, "PRAGMA cache_size=-65536", NULL);
 #elif defined(DB_SQLITE)
     int flags = SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0);
     if (sqlite3_open_v2(path, &db->db, flags, NULL) != SQLITE_OK) {
         fail(sqlite3_errmsg(db->db));
     }
     exec_sql(db, "PRAGMA journal_mode=WAL", NULL);
-    exec_sql(db, "PRAGMA synchronous=FULL", NULL);
-#if SQLITE_FULLFSYNC_VAL
-    exec_sql(db, "PRAGMA fullfsync=ON", NULL);
-    exec_sql(db, "PRAGMA checkpoint_fullfsync=ON", NULL);
-#else
+#if DB_SYNC_MODE == 2
+    exec_sql(db, "PRAGMA synchronous=NORMAL", NULL);
     exec_sql(db, "PRAGMA fullfsync=OFF", NULL);
     exec_sql(db, "PRAGMA checkpoint_fullfsync=OFF", NULL);
+#elif DB_SYNC_MODE == 1
+    exec_sql(db, "PRAGMA synchronous=FULL", NULL);
+    exec_sql(db, "PRAGMA fullfsync=OFF", NULL);
+    exec_sql(db, "PRAGMA checkpoint_fullfsync=OFF", NULL);
+#else
+    exec_sql(db, "PRAGMA synchronous=FULL", NULL);
+    exec_sql(db, "PRAGMA fullfsync=ON", NULL);
+    exec_sql(db, "PRAGMA checkpoint_fullfsync=ON", NULL);
 #endif
     exec_sql(db, "PRAGMA wal_autocheckpoint=0", NULL);
     exec_sql(db, "PRAGMA cache_size=-65536", NULL);
@@ -878,6 +908,49 @@ static void mode_read(const char *path, int64_t expected_rows, size_t repeats, s
     free(actual);
 }
 
+static void mode_point_cold(const char *path, int64_t expected_rows, size_t probes) {
+    Db db = {0};
+    open_db(&db, path, 0);
+    Rows *actual = calloc(1, sizeof(Rows));
+    double *samples = calloc(probes, sizeof(double));
+    require(actual && samples, "alloc point_cold");
+
+    Stmt pt_stmt = {0};
+    prep_stmt(&db, POINT_SQL, &pt_stmt);
+
+    for (size_t p = 0; p < probes; p++) {
+        int64_t id = ((int64_t)p * 7919LL) % expected_rows;
+        Cell key = cell_int(id);
+        double t0 = now_sec();
+        exec_stmt(&db, &pt_stmt, &key, 1, actual);
+        samples[p] = now_sec() - t0;
+        require(actual->rows == 1 && actual->columns == 8 && actual->cells[0][0].integer == id,
+                "point_cold row verification failed");
+        Cell expected_row[11];
+        make_event(id, expected_row);
+        require(actual->cells[0][2].integer == expected_row[2].integer &&
+                actual->cells[0][7].integer == expected_row[9].integer,
+                "point_cold payload verification failed");
+    }
+
+    exec_sql(&db, "SELECT COUNT(*) FROM events", actual);
+    require(actual->rows == 1 && actual->cells[0][0].integer == expected_rows, "point_cold COUNT(*) mismatch");
+
+    free_stmt(&pt_stmt);
+    close_db(&db);
+
+    printf("{\"engine\":\"%s\",\"version\":\"%s\",\"mode\":\"point_cold\",\"rows\":%lld,"
+           "\"file_bytes\":%llu,\"peak_rss_bytes\":%llu,",
+           ENGINE, engine_version(), (long long)expected_rows,
+           (unsigned long long)file_size_or_zero(path),
+           (unsigned long long)peak_rss_bytes());
+    print_samples_json("point_cold_seconds", samples, probes);
+    puts("}");
+
+    free(samples);
+    free(actual);
+}
+
 static void mode_mutate(const char *path, int64_t rows, size_t ops) {
     require(ops > 0 && ops <= 200, "ops in 1..200");
     Db db = {0};
@@ -1086,6 +1159,8 @@ int main(int argc, char **argv) {
         mode_verify(path, rows, (int)extra);
     } else if (strcmp(mode, "read") == 0) {
         mode_read(path, rows, repeats, probes);
+    } else if (strcmp(mode, "point_cold") == 0) {
+        mode_point_cold(path, rows, probes);
     } else if (strcmp(mode, "mutate") == 0) {
         mode_mutate(path, rows, (size_t)extra);
     } else if (strcmp(mode, "mixed") == 0) {

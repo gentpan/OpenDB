@@ -24,12 +24,29 @@ use std::{
 /// transaction is allowed within the hard 512 MiB stream limit.
 pub const WAL_CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
 
+/// WAL and commit durability policy.
+///
+/// Matches SQLite semantics while defaulting to strict hardware durability:
+/// - `Full`: macOS `F_FULLFSYNC` / OS full hardware flush on every WAL commit and checkpoint.
+/// - `Fsync`: POSIX `fsync()` on macOS (matching SQLite `synchronous=FULL, fullfsync=OFF`) / `sync_data()` elsewhere.
+/// - `Normal`: skip per-commit WAL syncs, syncing cleanly on WAL checkpoints (matching SQLite WAL `synchronous=NORMAL`).
+/// - `Off`: skip OS flush calls entirely for maximum ingestion throughput without power-loss durability.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SyncMode {
+    #[default]
+    Full,
+    Fsync,
+    Normal,
+    Off,
+}
+
 /// Configuration options for opening or creating a page store.
 #[derive(Clone, Debug, Default)]
 pub struct StorageOptions {
     pub cache_pages: usize,
     pub busy_timeout: std::time::Duration,
     pub encryption: Option<EncryptionKey>,
+    pub sync_mode: SyncMode,
 }
 
 impl StorageOptions {
@@ -38,6 +55,7 @@ impl StorageOptions {
             cache_pages,
             busy_timeout: std::time::Duration::ZERO,
             encryption: None,
+            sync_mode: SyncMode::Full,
         }
     }
 
@@ -48,6 +66,11 @@ impl StorageOptions {
 
     pub fn with_encryption(mut self, key: EncryptionKey) -> Self {
         self.encryption = Some(key);
+        self
+    }
+
+    pub fn with_sync_mode(mut self, sync_mode: SyncMode) -> Self {
+        self.sync_mode = sync_mode;
         self
     }
 }
@@ -106,6 +129,9 @@ pub trait PageStore {
     fn verifies_page_checksums(&self) -> bool {
         false
     }
+    fn has_zero_copy_store(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +161,7 @@ pub struct Storage {
     wal_directory_synced: bool,
     wal: Option<recovery::WalState>,
     wal_encode_buf: Vec<u8>,
+    sync_mode: SyncMode,
     cipher: Option<std::sync::Arc<crypto::PageCipher>>,
     read_view: Option<std::sync::Arc<snapshot::ReadView>>,
     readers: Vec<std::sync::Weak<snapshot::ReadView>>,
@@ -244,14 +271,10 @@ impl Storage {
             File::open(parent)?.sync_all()?;
         }
         let wal_path = recovery::wal_path(path.as_ref())?;
-        Ok(Self::from_parts(
-            Some(file),
-            header,
-            0,
-            options.cache_pages,
-            wal_path,
-            cipher,
-        ))
+        let mut storage =
+            Self::from_parts(Some(file), header, 0, options.cache_pages, wal_path, cipher);
+        storage.sync_mode = options.sync_mode;
+        Ok(storage)
     }
 
     /// Creates an ephemeral in-memory page store with no file or WAL I/O.
@@ -429,6 +452,7 @@ impl Storage {
             wal_path,
             cipher,
         );
+        storage.sync_mode = options.sync_mode;
         storage.remap_committed();
         Ok(storage)
     }
@@ -455,9 +479,41 @@ impl Storage {
             wal_directory_synced: false,
             wal: None,
             wal_encode_buf: Vec::new(),
+            sync_mode: SyncMode::Full,
             cipher,
             read_view: None,
             readers: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn sync_mode(&self) -> SyncMode {
+        self.sync_mode
+    }
+
+    #[inline]
+    pub fn set_sync_mode(&mut self, sync_mode: SyncMode) {
+        self.sync_mode = sync_mode;
+    }
+
+    #[inline]
+    pub fn cache_pages(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn set_cache_pages(&mut self, pages: usize) {
+        self.capacity = pages;
+        if pages == 0 {
+            self.cache.clear();
+            self.lru.clear();
+            return;
+        }
+        while self.cache.len() > self.capacity {
+            if let Some(id) = self.lru.pop_front() {
+                self.cache.remove(&id);
+            } else {
+                break;
+            }
         }
     }
 
@@ -608,6 +664,7 @@ impl Storage {
                 &page_refs,
                 self.cipher.as_deref(),
                 &mut self.wal_directory_synced,
+                self.sync_mode,
             )
         } else {
             let mut wal_buf = std::mem::take(&mut self.wal_encode_buf);
@@ -633,6 +690,7 @@ impl Storage {
                 pages.keys().copied(),
                 &wal_buf,
                 &mut self.wal_directory_synced,
+                self.sync_mode,
             );
             if wal_buf.capacity() > 4 * 1024 * 1024 {
                 wal_buf.clear();
@@ -662,16 +720,19 @@ impl Storage {
         }
         self.healthy()?;
         self.flush_wal()?;
-        if let Err(error) = self.file.as_mut().expect("file-backed storage").sync_all() {
+        let ckpt_sync = match self.sync_mode {
+            SyncMode::Normal => SyncMode::Full,
+            other => other,
+        };
+        if let Err(error) =
+            recovery::sync_file(self.file.as_ref().expect("file-backed storage"), ckpt_sync)
+        {
             self.poisoned = true;
             return Err(error.into());
         }
         let bytes = self.header.encode();
         if let Err(error) = self.put(1 - self.active_header, &bytes).and_then(|()| {
-            self.file
-                .as_mut()
-                .expect("file-backed storage")
-                .sync_all()
+            recovery::sync_file(self.file.as_ref().expect("file-backed storage"), ckpt_sync)
                 .map_err(Error::from)
         }) {
             self.poisoned = true;
@@ -710,6 +771,7 @@ impl Storage {
 
     fn flush_wal(&mut self) -> Result<()> {
         let cipher = self.cipher.clone();
+        let sync_mode = self.sync_mode;
         if let Some(wal) = &mut self.wal {
             // Unmap before mutating file in place during checkpoint.
             self.mmap = None;
@@ -718,7 +780,9 @@ impl Storage {
                 .file
                 .as_mut()
                 .expect("file-backed storage")
-                .with_io_lock(|file| recovery::checkpoint(file, wal, header, cipher.as_deref()));
+                .with_io_lock(|file| {
+                    recovery::checkpoint(file, wal, header, cipher.as_deref(), sync_mode)
+                });
             if let Err(error) = res {
                 self.poisoned = true;
                 self.cache.clear();
@@ -829,13 +893,18 @@ impl Storage {
             self.forget(page.id);
             return;
         }
-        if self.lru.back() != Some(&page.id) {
-            if self.cache.contains_key(&page.id) {
+        if self.cache.contains_key(&page.id) {
+            if self.lru.back() != Some(&page.id) {
                 Self::remove_lru_entry(&mut self.lru, page.id);
-            } else if self.cache.len() == self.capacity
-                && let Some(id) = self.lru.pop_front()
-            {
-                self.cache.remove(&id);
+                self.lru.push_back(page.id);
+            }
+        } else {
+            while self.cache.len() >= self.capacity {
+                if let Some(id) = self.lru.pop_front() {
+                    self.cache.remove(&id);
+                } else {
+                    break;
+                }
             }
             self.lru.push_back(page.id);
         }
@@ -1005,6 +1074,10 @@ impl PageStore for Storage {
     fn verifies_page_checksums(&self) -> bool {
         true
     }
+    #[inline]
+    fn has_zero_copy_store(&self) -> bool {
+        self.mmap.is_some() && self.read_view.is_none() && self.wal.is_none()
+    }
     fn read_scan_page(&mut self, id: PageId) -> Result<Page> {
         self.check_id(id)?;
         if let Some(page) = self.cache.get(&id) {
@@ -1140,12 +1213,9 @@ impl PageStore for Storage {
     }
     fn with_page<R>(&mut self, id: PageId, visitor: impl FnOnce(&Page) -> Result<R>) -> Result<R> {
         self.check_id(id)?;
-        if let Some(page) = self.cache.get(&id) {
-            if self.lru.back() != Some(&id) {
-                Self::remove_lru_entry(&mut self.lru, id);
-                self.lru.push_back(id);
-            }
-            return visitor(page);
+        if self.cache.contains_key(&id) {
+            self.touch_lru(id);
+            return visitor(self.cache.get(&id).expect("cached page"));
         }
         let page = self.load_point_uncached_page(id)?;
         if !self.cache_admits(&page) {
@@ -1259,7 +1329,13 @@ impl PageStore for Storage {
             ));
         }
         self.flush_wal()?;
-        if let Err(e) = self.file.as_mut().expect("file-backed storage").sync_all() {
+        let ckpt_sync = match self.sync_mode {
+            SyncMode::Normal => SyncMode::Full,
+            other => other,
+        };
+        if let Err(e) =
+            recovery::sync_file(self.file.as_ref().expect("file-backed storage"), ckpt_sync)
+        {
             self.poisoned = true;
             return Err(e.into());
         }

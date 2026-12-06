@@ -58,13 +58,18 @@ def render_png(svg_text: str, png_path: Path):
 
 def build_architecture_svg(summary: dict) -> str:
     odb_ana = summary["OpenDB-Analytics"]
+    odb_fsync = summary["OpenDB-Fsync"]
+    sql_on = summary["SQLite-FullFsync"]
     pk_us = odb_ana["read"]["point_p50_seconds"] * 1e6
+    pk_cold_us = odb_ana["read"]["point_cold_p50_seconds"] * 1e6
     ingest_s = odb_ana["write"]["total_seconds"]
+    fsync_s = odb_fsync["write"]["total_seconds"]
     size_mib = odb_ana["compact"]["file_bytes"] / (1024 * 1024)
     url_ms = odb_ana["read"]["warm_median_seconds"]["url_top"] * 1e3
     win_ms = odb_ana["read"]["warm_median_seconds"]["window_stats"] * 1e3
     compact_ms = odb_ana["compact"]["compact_seconds"] * 1e3
     rss_mib = odb_ana["read"]["peak_rss_bytes"] / (1024 * 1024)
+    sql_rss_mib = sql_on["read"]["peak_rss_bytes"] / (1024 * 1024)
 
     w, h = 1160, 565
     parts = [
@@ -141,8 +146,8 @@ def build_architecture_svg(summary: dict) -> str:
     # Left: OLTP Row Engine
     parts.append(f'<rect x="32" y="318" width="398" height="110" rx="10" fill="{CARD_BG}" stroke="{COLOR_SQLITE}" stroke-width="1.6"/>')
     parts.append(f'<text x="48" y="342" font-family="{FONT}" font-size="14" font-weight="700" fill="{TEXT}">OLTP Row Engine &amp; WAL02</text>')
-    parts.append(f'<text x="48" y="362" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• B-Tree Primary Key Index ({pk_us:.1f} µs p50 lookup / 1M rows)</text>')
-    parts.append(f'<text x="48" y="380" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• Strict WAL02 F_FULLFSYNC commits ({ingest_s:.2f} s / 1M ingest)</text>')
+    parts.append(f'<text x="48" y="362" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• B-Tree Primary Key Index ({pk_us:.1f} µs warm / {pk_cold_us:.1f} µs cold p50)</text>')
+    parts.append(f'<text x="48" y="380" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• PRAGMA synchronous/fullfsync ({fsync_s:.2f} s fsync / {ingest_s:.2f} s full)</text>')
     parts.append(f'<text x="48" y="398" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• SAVEPOINTs · busy_timeout · Okapi BM25 Full-Text Index</text>')
     parts.append(f'<text x="48" y="416" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• Hot delta overlay preserves immediate read consistency</text>')
 
@@ -161,7 +166,7 @@ def build_architecture_svg(summary: dict) -> str:
     parts.append(f'<text x="746" y="362" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• Dictionary / Bitpack / LZ4 columnar compressed segments</text>')
     parts.append(f'<text x="746" y="380" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• Fast aggregations ({win_ms:.2f} ms window · {url_ms:.2f} ms top-20 / 1M)</text>')
     parts.append(f'<text x="746" y="398" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• External disk-spill sort &amp; hash aggregation operators</text>')
-    parts.append(f'<text x="746" y="416" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• Bounded memory profile ({rss_mib:.1f} MiB peak read RSS)</text>')
+    parts.append(f'<text x="746" y="416" font-family="{FONT}" font-size="11.5" fill="{MUTED}">• Bounded memory ({rss_mib:.1f} MiB RSS vs SQLite {sql_rss_mib:.1f} MiB)</text>')
 
     parts.append(f'<line x1="231" y1="428" x2="231" y2="454" stroke="{MUTED}" stroke-width="1.4" marker-end="url(#arrow)"/>')
     parts.append(f'<line x1="929" y1="428" x2="929" y2="454" stroke="{MUTED}" stroke-width="1.4" marker-end="url(#arrow)"/>')
@@ -220,16 +225,16 @@ def build_olap_svg(summary: dict) -> str:
         parts.append(f'<rect x="{lx}" y="88" width="14" height="14" rx="3" fill="{col}"/>')
         parts.append(f'<text x="{lx + 21}" y="100" font-family="{FONT}" font-size="12" font-weight="600" fill="{TEXT}">{esc(label)}</text>')
 
-    # Left Panel: All 3 Engines (0..160 ms)
+    # Left Panel: All 3 Engines (0..180 ms)
     lx0, ly0, lw, lh = 32, 118, 538, 412
     parts.append(f'<rect x="{lx0}" y="{ly0}" width="{lw}" height="{lh}" rx="10" fill="{CARD_BG}" stroke="{BORDER}" stroke-width="1.2"/>')
-    parts.append(f'<text x="{lx0 + 16}" y="{ly0 + 26}" font-family="{FONT}" font-size="14" font-weight="700" fill="{TEXT}">All 3 Engines Comparison (0 – 160 ms scale)</text>')
+    parts.append(f'<text x="{lx0 + 16}" y="{ly0 + 26}" font-family="{FONT}" font-size="14" font-weight="700" fill="{TEXT}">All 3 Engines Comparison (0 – 180 ms scale)</text>')
 
     plot_x = lx0 + 150
     plot_w = 278
-    max_ms_left = 160.0
+    max_ms_left = 180.0
     parts.append(f'<line x1="{plot_x}" y1="{ly0 + 44}" x2="{plot_x}" y2="{ly0 + lh - 34}" stroke="{BORDER}" stroke-width="1"/>')
-    for tick in (0, 40, 80, 120, 160):
+    for tick in (0, 45, 90, 135, 180):
         tx = plot_x + (tick / max_ms_left) * plot_w
         parts.append(f'<line x1="{tx:.1f}" y1="{ly0 + 44}" x2="{tx:.1f}" y2="{ly0 + lh - 34}" stroke="{GRID}" stroke-width="1"/>')
         parts.append(f'<text x="{tx:.1f}" y="{ly0 + lh - 16}" text-anchor="middle" font-family="{FONT}" font-size="10.5" fill="{MUTED}">{tick}</text>')
@@ -253,16 +258,16 @@ def build_olap_svg(summary: dict) -> str:
             parts.append(f'<rect x="{plot_x}" y="{by}" width="{bw:.1f}" height="10" rx="2.5" fill="{col}"/>')
             parts.append(f'<text x="{plot_x + bw + 6:.1f}" y="{by + 8.5}" font-family="{MONO}" font-size="10" fill="{TEXT if b_idx == 0 else MUTED}" font-weight="{"700" if b_idx == 0 else "400"}">{esc(suffix)}</text>')
 
-    # Right Panel: Head-to-Head Zoom OpenDB vs DuckDB (0..28 ms)
+    # Right Panel: Head-to-Head Zoom OpenDB vs DuckDB (0..32 ms)
     rx0, ry0, rw, rh = 590, 118, 538, 412
     parts.append(f'<rect x="{rx0}" y="{ry0}" width="{rw}" height="{rh}" rx="10" fill="{CARD_BG}" stroke="{BORDER}" stroke-width="1.2"/>')
-    parts.append(f'<text x="{rx0 + 16}" y="{ry0 + 26}" font-family="{FONT}" font-size="14" font-weight="700" fill="{TEXT}">Zoom: OpenDB vs DuckDB Single-Thread (0 – 28 ms)</text>')
+    parts.append(f'<text x="{rx0 + 16}" y="{ry0 + 26}" font-family="{FONT}" font-size="14" font-weight="700" fill="{TEXT}">Zoom: OpenDB vs DuckDB Single-Thread (0 – 32 ms)</text>')
 
     rplot_x = rx0 + 150
     rplot_w = 278
-    max_ms_right = 28.0
+    max_ms_right = 32.0
     parts.append(f'<line x1="{rplot_x}" y1="{ry0 + 44}" x2="{rplot_x}" y2="{ry0 + rh - 34}" stroke="{BORDER}" stroke-width="1"/>')
-    for tick in (0, 7, 14, 21, 28):
+    for tick in (0, 8, 16, 24, 32):
         tx = rplot_x + (tick / max_ms_right) * rplot_w
         parts.append(f'<line x1="{tx:.1f}" y1="{ry0 + 44}" x2="{tx:.1f}" y2="{ry0 + rh - 34}" stroke="{GRID}" stroke-width="1"/>')
         parts.append(f'<text x="{tx:.1f}" y="{ry0 + rh - 16}" text-anchor="middle" font-family="{FONT}" font-size="10.5" fill="{MUTED}">{tick}</text>')
@@ -289,7 +294,7 @@ def build_olap_svg(summary: dict) -> str:
     sum_sql = sum(sql[q] for q, _ in queries) * 1e3
     parts.append(f'<rect x="32" y="544" width="1096" height="48" rx="8" fill="#f1f5f9" stroke="{BORDER_SUBTLE}" stroke-width="1"/>')
     parts.append(f'<text x="48" y="564" font-family="{FONT}" font-size="11.5" font-weight="600" fill="{TEXT}">Sum of 6 Analytical Queries: OpenDB {sum_odb:.2f} ms vs DuckDB (1T) {sum_duck:.2f} ms ({sum_duck/sum_odb:.2f}×) vs SQLite {sum_sql:.2f} ms ({sum_sql/sum_odb:.1f}×)</text>')
-    parts.append(f'<text x="48" y="582" font-family="{FONT}" font-size="11" fill="{MUTED}">Note: Single-threaded prepared SQL across all engines (DuckDB threads=1, memory_limit=1GB; OpenDB 64 MiB analytics cache / 256 MiB stream budget). MySQL unavailable locally (omitted).</text>')
+    parts.append(f'<text x="48" y="582" font-family="{FONT}" font-size="11" fill="{MUTED}">Note: Single-threaded prepared SQL across all engines (DuckDB threads=1, memory_limit=1GB; OpenDB 128 MiB analytics cache / 256 MiB stream; SQLite cache_size=-65536). MySQL unavailable locally.</text>')
 
     parts.append("</svg>")
     return "\n".join(parts)
@@ -300,72 +305,76 @@ def _draw_mini_hbar(parts, x, y, w, h, title, subtitle, rows, max_val, fmt_fn):
     parts.append(f'<text x="{x + 16}" y="{y + 24}" font-family="{FONT}" font-size="13.5" font-weight="700" fill="{TEXT}">{esc(title)}</text>')
     parts.append(f'<text x="{x + 16}" y="{y + 41}" font-family="{FONT}" font-size="11" fill="{MUTED}">{esc(subtitle)}</text>')
 
-    px = x + 170
-    pw = w - 348
-    start_y = y + 58
-    step = (h - 72) / max(len(rows), 1)
+    px = x + 178
+    pw = w - 356
+    start_y = y + 56
+    step = (h - 68) / max(len(rows), 1)
+    bar_h = 15 if len(rows) <= 4 else 13
     for idx, (label, val, col, note) in enumerate(rows):
         ry = start_y + idx * step
-        bar_h = 16
         bw = max(3.0, (val / max_val) * pw)
-        parts.append(f'<text x="{px - 10}" y="{ry + 12}" text-anchor="end" font-family="{FONT}" font-size="11.5" font-weight="600" fill="{TEXT}">{esc(label)}</text>')
+        parts.append(f'<text x="{px - 10}" y="{ry + bar_h - 3}" text-anchor="end" font-family="{FONT}" font-size="11" font-weight="600" fill="{TEXT}">{esc(label)}</text>')
         parts.append(f'<rect x="{px}" y="{ry}" width="{bw:.1f}" height="{bar_h}" rx="3.5" fill="{col}"/>')
         txt = fmt_fn(val) + (f" {note}" if note else "")
-        parts.append(f'<text x="{px + bw + 7:.1f}" y="{ry + 12}" font-family="{MONO}" font-size="10.5" font-weight="600" fill="{TEXT}">{esc(txt)}</text>')
+        parts.append(f'<text x="{px + bw + 7:.1f}" y="{ry + bar_h - 3}" font-family="{MONO}" font-size="10.5" font-weight="600" fill="{TEXT}">{esc(txt)}</text>')
 
 
 def build_oltp_resources_svg(summary: dict) -> str:
     odb_a = summary["OpenDB-Analytics"]
     odb_h = summary["OpenDB-Heap"]
+    odb_fsync = summary["OpenDB-Fsync"]
+    odb_norm = summary["OpenDB-Normal"]
     sql_on = summary["SQLite-FullFsync"]
     sql_off = summary["SQLite-Default"]
+    sql_norm = summary["SQLite-Normal"]
     duck = summary["DuckDB"]
 
-    w, h = 1160, 645
+    w, h = 1160, 706
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
         f'<rect width="{w}" height="{h}" rx="14" fill="{BG}" stroke="{BORDER}" stroke-width="1.5"/>',
-        f'<text x="32" y="40" font-family="{FONT}" font-size="21" font-weight="700" fill="{TEXT}">OLTP Latency, Transactional Ingest &amp; Resource Efficiency (1M Rows)</text>',
-        f'<text x="32" y="62" font-family="{FONT}" font-size="13" fill="{MUTED}">3-trial medians on Apple M5 Max · Distinguishing hardware F_FULLFSYNC durability vs relaxed fsync defaults</text>',
+        f'<text x="32" y="40" font-family="{FONT}" font-size="21" font-weight="700" fill="{TEXT}">OLTP Latency, Durability Modes &amp; Resource Efficiency (1M Rows)</text>',
+        f'<text x="32" y="62" font-family="{FONT}" font-size="13" fill="{MUTED}">3-trial medians on Apple M5 Max · Apples-to-apples matched F_FULLFSYNC, POSIX fsync, and WAL NORMAL tiers</text>',
         f'<line x1="32" y1="76" x2="1128" y2="76" stroke="{BORDER_SUBTLE}" stroke-width="1"/>',
     ]
 
     # Top-Left: PK Point Lookup p50
     pk_rows = [
-        ("SQLite (fullfsync=ON)", sql_on["read"]["point_p50_seconds"] * 1e6, COLOR_SQLITE, ""),
-        ("SQLite (fullfsync=OFF)", sql_off["read"]["point_p50_seconds"] * 1e6, COLOR_SQLITE_FAST, ""),
-        ("OpenDB (Analytics Tier)", odb_a["read"]["point_p50_seconds"] * 1e6, COLOR_OPENDB, f"(p95: {odb_a['read']['point_p95_seconds']*1e6:.0f} µs)"),
-        ("DuckDB v2.0.0 (1T)", duck["read"]["point_p50_seconds"] * 1e6, COLOR_DUCKDB, "(13.4× slower)"),
+        ("OpenDB (Warm p50)", odb_a["read"]["point_p50_seconds"] * 1e6, COLOR_OPENDB, "(3× vs SQLite)"),
+        ("OpenDB (Cold p50)", odb_a["read"]["point_cold_p50_seconds"] * 1e6, COLOR_ACCENT, "(no prior OLAP)"),
+        ("SQLite 3.54.1 (Warm)", sql_on["read"]["point_p50_seconds"] * 1e6, COLOR_SQLITE, f"({sql_on['read']['point_cold_p50_seconds']*1e6:.1f} µs cold)"),
+        ("DuckDB v2.0.0 (1T)", duck["read"]["point_p50_seconds"] * 1e6, COLOR_DUCKDB, "(91× slower)"),
     ]
     _draw_mini_hbar(
-        parts, 32, 92, 538, 206,
+        parts, 32, 92, 538, 222,
         "Primary-Key Point Lookup (p50 µs, lower is better)",
-        "1,000 deterministic WHERE id=? probes per trial",
+        "1,000 WHERE id=? probes · cache_size=-65536 (64 MiB)",
         pk_rows, 100.0, lambda v: f"{v:.1f} µs"
     )
 
     # Top-Right: 1M-Row Write + Checkpoint + Close
     wr_rows = [
-        ("SQLite (fullfsync=OFF)", sql_off["write"]["total_seconds"], COLOR_SQLITE_FAST, "(no F_FULLFSYNC)"),
-        ("OpenDB (F_FULLFSYNC)", odb_a["write"]["total_seconds"], COLOR_OPENDB, "(incl. auto-tier)"),
-        ("SQLite (fullfsync=ON)", sql_on["write"]["total_seconds"], COLOR_SQLITE, "(matched sync)"),
-        ("DuckDB (1T, 1k tx SQL)", duck["write"]["total_seconds"], COLOR_DUCKDB, "(prepared SQL)"),
+        ("OpenDB (fullfsync=OFF)", odb_fsync["write"]["total_seconds"], COLOR_OPENDB, "(25% faster vs SQLite)"),
+        ("SQLite (fullfsync=OFF)", sql_off["write"]["total_seconds"], COLOR_SQLITE_FAST, "(matched fsync)"),
+        ("OpenDB (F_FULLFSYNC)", odb_a["write"]["total_seconds"], COLOR_ACCENT, "(incl. auto-tier)"),
+        ("SQLite (fullfsync=ON)", sql_on["write"]["total_seconds"], COLOR_SQLITE, "(matched flush)"),
+        ("DuckDB (1T, prep SQL)", duck["write"]["total_seconds"], COLOR_DUCKDB, "(28× slower)"),
     ]
     _draw_mini_hbar(
-        parts, 590, 92, 538, 206,
+        parts, 590, 92, 538, 222,
         "1M-Row Transactional Ingest Total (seconds, lower is better)",
-        "Prepared 20-row INSERTs in 1,000-row BEGIN/COMMIT txs + checkpoint + close",
-        wr_rows, 28.0, lambda v: f"{v:.2f} s"
+        "1,000-row BEGIN/COMMIT txs + checkpoint + close (NORMAL: 0.76s vs 0.70s)",
+        wr_rows, 30.0, lambda v: f"{v:.2f} s"
     )
 
     # Bottom-Left: File Size (MiB)
     sz_rows = [
         ("OpenDB (.odb)", odb_a["compact"]["file_bytes"] / (1024 * 1024), COLOR_OPENDB, "(smallest)"),
         ("DuckDB (1-file)", duck["read"]["file_bytes"] / (1024 * 1024), COLOR_DUCKDB, "(2.8× OpenDB)"),
-        ("SQLite 3.54.1 (B-Tree)", sql_on["read"]["file_bytes"] / (1024 * 1024), COLOR_SQLITE, "(10.2× OpenDB)"),
+        ("SQLite 3.54.1", sql_on["read"]["file_bytes"] / (1024 * 1024), COLOR_SQLITE, "(10.2× OpenDB)"),
     ]
     _draw_mini_hbar(
-        parts, 32, 314, 538, 206,
+        parts, 32, 330, 538, 204,
         "On-Disk Database Size for 1M Events (MiB, lower is better)",
         "Measured after checkpoint + close with WAL = 0 bytes",
         sz_rows, 110.0, lambda v: f"{v:.1f} MiB"
@@ -373,49 +382,69 @@ def build_oltp_resources_svg(summary: dict) -> str:
 
     # Bottom-Right: Peak Read RSS (MiB)
     rss_rows = [
-        ("OpenDB (Analytics Tier)", odb_a["read"]["peak_rss_bytes"] / (1024 * 1024), COLOR_OPENDB, "(lowest)"),
+        ("OpenDB (Analytics)", odb_a["read"]["peak_rss_bytes"] / (1024 * 1024), COLOR_OPENDB, "(4.1× lower)"),
         ("OpenDB (Heap)", odb_h["read"]["peak_rss_bytes"] / (1024 * 1024), COLOR_ACCENT, ""),
         ("DuckDB v2.0.0 (1T)", duck["read"]["peak_rss_bytes"] / (1024 * 1024), COLOR_DUCKDB, ""),
-        ("SQLite 3.54.1", sql_on["read"]["peak_rss_bytes"] / (1024 * 1024), COLOR_SQLITE, "(5.3× OpenDB)"),
+        ("SQLite 3.54.1", sql_on["read"]["peak_rss_bytes"] / (1024 * 1024), COLOR_SQLITE, "(4.1× OpenDB)"),
     ]
     _draw_mini_hbar(
-        parts, 590, 314, 538, 206,
+        parts, 590, 330, 538, 204,
         "Peak Read Process Memory RSS (MiB, lower is better)",
         "OS rusage ru_maxrss across cold + 5 warm OLAP + 1,000 PK probes",
         rss_rows, 370.0, lambda v: f"{v:.1f} MiB"
     )
 
-    # Footer Summary Callout (Autocommit Mutations & Mixed HTAP)
-    u_odb = odb_a["mutate"]["update_p50_seconds"] * 1e3
-    d_odb = odb_a["mutate"]["delete_p50_seconds"] * 1e3
-    u_son = sql_on["mutate"]["update_p50_seconds"] * 1e3
-    d_son = sql_on["mutate"]["delete_p50_seconds"] * 1e3
-    u_soff = sql_off["mutate"]["update_p50_seconds"] * 1e6
-    d_soff = sql_off["mutate"]["delete_p50_seconds"] * 1e6
+    # Footer Summary Callout (All Sync Modes Mutations & Mixed HTAP + Tail Note)
+    u_odb_full = odb_a["mutate"]["update_p50_seconds"] * 1e3
+    d_odb_full = odb_a["mutate"]["delete_p50_seconds"] * 1e3
+    u_sql_full = sql_on["mutate"]["update_p50_seconds"] * 1e3
+    d_sql_full = sql_on["mutate"]["delete_p50_seconds"] * 1e3
+
+    u_odb_fsync = odb_fsync["mutate"]["update_p50_seconds"] * 1e6
+    d_odb_fsync = odb_fsync["mutate"]["delete_p50_seconds"] * 1e6
+    u_sql_fsync = sql_off["mutate"]["update_p50_seconds"] * 1e6
+    d_sql_fsync = sql_off["mutate"]["delete_p50_seconds"] * 1e6
+
+    u_odb_norm = odb_norm["mutate"]["update_p50_seconds"] * 1e6
+    d_odb_norm = odb_norm["mutate"]["delete_p50_seconds"] * 1e6
+    u_sql_norm = sql_norm["mutate"]["update_p50_seconds"] * 1e6
+    d_sql_norm = sql_norm["mutate"]["delete_p50_seconds"] * 1e6
     u_duck = duck["mutate"]["update_p50_seconds"] * 1e6
     d_duck = duck["mutate"]["delete_p50_seconds"] * 1e6
 
-    mix_odb_tx = odb_a["mixed"]["tx_commit_p50_seconds"] * 1e3
-    mix_odb_url = odb_a["mixed"]["url_top_p50_seconds"] * 1e3
-    mix_son_tx = sql_on["mixed"]["tx_commit_p50_seconds"] * 1e3
-    mix_son_url = sql_on["mixed"]["url_top_p50_seconds"] * 1e3
-    mix_duck_tx = duck["mixed"]["tx_commit_p50_seconds"] * 1e3
-    mix_duck_url = duck["mixed"]["url_top_p50_seconds"] * 1e3
+    mix_on_tx = odb_norm["mixed"]["tx_commit_p50_seconds"] * 1e3
+    mix_on_url = odb_norm["mixed"]["url_top_p50_seconds"] * 1e3
+    mix_sn_tx = sql_norm["mixed"]["tx_commit_p50_seconds"] * 1e3
+    mix_sn_url = sql_norm["mixed"]["url_top_p50_seconds"] * 1e3
+    mix_dk_tx = duck["mixed"]["tx_commit_p50_seconds"] * 1e3
+    mix_dk_url = duck["mixed"]["url_top_p50_seconds"] * 1e3
 
-    parts.append(f'<rect x="32" y="536" width="1096" height="86" rx="10" fill="#f1f5f9" stroke="{BORDER}" stroke-width="1.2"/>')
-    parts.append(f'<text x="48" y="560" font-family="{FONT}" font-size="12.5" font-weight="700" fill="{TEXT}">Transactional Mutation &amp; Mixed HTAP Summary (1M Rows + Live Deltas)</text>')
+    p95_warm = odb_a["read"]["point_p95_seconds"] * 1e6
+    p95_cold = odb_a["read"]["point_cold_p95_seconds"] * 1e6
+
+    parts.append(f'<rect x="32" y="550" width="1096" height="136" rx="10" fill="#f1f5f9" stroke="{BORDER}" stroke-width="1.2"/>')
+    parts.append(f'<text x="48" y="574" font-family="{FONT}" font-size="12.5" font-weight="700" fill="{TEXT}">Autocommit Mutations, Mixed HTAP &amp; Tail Latency Disclosure</text>')
     parts.append(
-        f'<text x="48" y="582" font-family="{FONT}" font-size="11.5" fill="{TEXT}">'
-        f'• <tspan font-weight="600">Autocommit Single-Row UPDATE / DELETE (p50):</tspan> '
-        f'OpenDB {u_odb:.2f} / {d_odb:.2f} ms (F_FULLFSYNC) ≈ SQLite fullfsync=ON {u_son:.2f} / {d_son:.2f} ms '
-        f'| SQLite fullfsync=OFF {u_soff:.1f} / {d_soff:.1f} µs | DuckDB {u_duck:.0f} / {d_duck:.0f} µs</text>'
+        f'<text x="48" y="596" font-family="{FONT}" font-size="11.5" fill="{TEXT}">'
+        f'• <tspan font-weight="600">Autocommit UPDATE / DELETE (p50):</tspan> '
+        f'WAL NORMAL: OpenDB {u_odb_norm:.0f}/{d_odb_norm:.0f} µs vs SQLite {u_sql_norm:.0f}/{d_sql_norm:.0f} µs '
+        f'| POSIX fsync: OpenDB {u_odb_fsync:.0f}/{d_odb_fsync:.0f} µs vs SQLite {u_sql_fsync:.0f}/{d_sql_fsync:.0f} µs</text>'
     )
     parts.append(
-        f'<text x="48" y="604" font-family="{FONT}" font-size="11.5" fill="{TEXT}">'
-        f'• <tspan font-weight="600">Mixed HTAP (1,000-row tx commit + live URL Top-20):</tspan> '
-        f'OpenDB tx {mix_odb_tx:.2f} ms, read {mix_odb_url:.2f} ms '
-        f'| SQLite fullfsync=ON tx {mix_son_tx:.2f} ms, read {mix_son_url:.2f} ms '
-        f'| DuckDB tx {mix_duck_tx:.2f} ms, read {mix_duck_url:.2f} ms</text>'
+        f'<text x="48" y="617" font-family="{FONT}" font-size="11.5" fill="{TEXT}">'
+        f'  <tspan font-weight="600">Hardware F_FULLFSYNC:</tspan> OpenDB {u_odb_full:.2f}/{d_odb_full:.2f} ms ≈ SQLite {u_sql_full:.2f}/{d_sql_full:.2f} ms '
+        f'| DuckDB (1T, default WAL): {u_duck:.0f}/{d_duck:.0f} µs</text>'
+    )
+    parts.append(
+        f'<text x="48" y="639" font-family="{FONT}" font-size="11.5" fill="{TEXT}">'
+        f'• <tspan font-weight="600">Mixed HTAP (1k tx + live Top-20 under WAL NORMAL):</tspan> '
+        f'OpenDB tx {mix_on_tx:.2f} ms, read {mix_on_url:.2f} ms '
+        f'| SQLite tx {mix_sn_tx:.2f} ms, read {mix_sn_url:.2f} ms (17× slower read) '
+        f'| DuckDB tx {mix_dk_tx:.2f} ms, read {mix_dk_url:.2f} ms</text>'
+    )
+    parts.append(
+        f'<text x="48" y="662" font-family="{FONT}" font-size="11" fill="{MUTED}">'
+        f'• Tail Disclosure: OpenDB PK p95 is {p95_warm:.0f} µs warm / {p95_cold:.0f} µs cold (~6% first-per-segment column merge; &gt;90% probes hit 1–2 µs), vs SQLite p95 5–7 µs.</text>'
     )
 
     parts.append("</svg>")
@@ -424,7 +453,7 @@ def build_oltp_resources_svg(summary: dict) -> str:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, default=ROOT / "benchmarks/results/standard-htap-20261206/results.json")
+    parser.add_argument("--input", type=Path, default=ROOT / "benchmarks/results/standard-htap-20261206-v2/results.json")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "docs/assets")
     args = parser.parse_args()
 

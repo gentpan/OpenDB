@@ -36,8 +36,25 @@ DUCK_LIBS = (
     "tpch_extension",
     "duckdb_static",
 )
-BASE_ENGINES = ("OpenDB", "SQLite-FullFsync", "SQLite-Default", "DuckDB")
-VARIANTS = ("OpenDB-Analytics", "OpenDB-Heap", "SQLite-FullFsync", "SQLite-Default", "DuckDB")
+BASE_ENGINES = (
+    "OpenDB-Full",
+    "OpenDB-Fsync",
+    "OpenDB-Normal",
+    "SQLite-FullFsync",
+    "SQLite-Default",
+    "SQLite-Normal",
+    "DuckDB",
+)
+VARIANTS = (
+    "OpenDB-Analytics",
+    "OpenDB-Heap",
+    "OpenDB-Fsync",
+    "OpenDB-Normal",
+    "SQLite-FullFsync",
+    "SQLite-Default",
+    "SQLite-Normal",
+    "DuckDB",
+)
 ANALYTICAL_QUERIES = (
     "global_uv",
     "window_stats",
@@ -155,36 +172,32 @@ def build_binaries(build_dir: Path):
     cc_common = ["cc", "-std=c11", "-O3", "-Wall", "-Wextra"]
     exes = {}
 
-    exes["OpenDB"] = build_dir / "bench_opendb"
-    run(cc_common + [
-        "-DDB_OPENDB",
-        f'-DOPENDB_VERSION_STR="{odb_ver}"',
-        "-I", ROOT / "crates/opendb-ffi/include",
-        SOURCE,
-        "-L", build_dir, "-lopendb_ffi",
-        f"-Wl,-rpath,{build_dir}",
-        "-o", exes["OpenDB"],
-    ])
+    for name, sync_val in (("OpenDB-Full", 0), ("OpenDB-Fsync", 1), ("OpenDB-Normal", 2)):
+        exe_path = build_dir / f"bench_{name.lower().replace('-', '_')}"
+        exes[name] = exe_path
+        run(cc_common + [
+            "-DDB_OPENDB",
+            f"-DDB_SYNC_MODE={sync_val}",
+            f'-DOPENDB_VERSION_STR="{odb_ver}"',
+            "-I", ROOT / "crates/opendb-ffi/include",
+            SOURCE,
+            "-L", build_dir, "-lopendb_ffi",
+            f"-Wl,-rpath,{build_dir}",
+            "-o", exe_path,
+        ])
 
-    exes["SQLite-FullFsync"] = build_dir / "bench_sqlite_fullfsync"
-    run(cc_common + [
-        "-DDB_SQLITE", "-DSQLITE_FULLFSYNC_VAL=1",
-        "-I", sqlite_prefix / "include",
-        SOURCE,
-        "-L", sqlite_prefix / "lib", "-lsqlite3",
-        f"-Wl,-rpath,{sqlite_prefix / 'lib'}",
-        "-o", exes["SQLite-FullFsync"],
-    ])
-
-    exes["SQLite-Default"] = build_dir / "bench_sqlite_default"
-    run(cc_common + [
-        "-DDB_SQLITE", "-DSQLITE_FULLFSYNC_VAL=0",
-        "-I", sqlite_prefix / "include",
-        SOURCE,
-        "-L", sqlite_prefix / "lib", "-lsqlite3",
-        f"-Wl,-rpath,{sqlite_prefix / 'lib'}",
-        "-o", exes["SQLite-Default"],
-    ])
+    for name, sync_val in (("SQLite-FullFsync", 0), ("SQLite-Default", 1), ("SQLite-Normal", 2)):
+        exe_path = build_dir / f"bench_{name.lower().replace('-', '_')}"
+        exes[name] = exe_path
+        run(cc_common + [
+            "-DDB_SQLITE",
+            f"-DDB_SYNC_MODE={sync_val}",
+            "-I", sqlite_prefix / "include",
+            SOURCE,
+            "-L", sqlite_prefix / "lib", "-lsqlite3",
+            f"-Wl,-rpath,{sqlite_prefix / 'lib'}",
+            "-o", exe_path,
+        ])
 
     exes["DuckDB"] = build_dir / "bench_duckdb"
     run(cc_common + ["-DDB_DUCKDB", "-I", duck_inc, "-c", SOURCE, "-o", build_dir / "duck.o"])
@@ -223,7 +236,7 @@ def build_binaries(build_dir: Path):
         "opendb_has_darwin_F_FULLFSYNC": has_fullfsync,
         "native_source_sha256": digest(SOURCE),
         "native_binary_sha256": {k: digest(v) for k, v in exes.items()},
-        "opendb_otool_L": run(["otool", "-L", exes["OpenDB"]]),
+        "opendb_otool_L": run(["otool", "-L", exes["OpenDB-Full"]]),
         "mysql_status": mysql_status,
     }
     return exes, env_meta
@@ -271,25 +284,38 @@ def validate_equivalence(exes, work_dir: Path):
         oracle_rows[qname] = [list(r) for r in ref.execute(sql, params).fetchall()]
     ref.close()
 
-    ext_map = {"OpenDB": ".odb", "SQLite-FullFsync": ".sqlite", "SQLite-Default": ".sqlite", "DuckDB": ".duckdb"}
+    ext_map = {
+        "OpenDB-Full": ".odb",
+        "OpenDB-Fsync": ".odb",
+        "OpenDB-Normal": ".odb",
+        "SQLite-FullFsync": ".sqlite",
+        "SQLite-Default": ".sqlite",
+        "SQLite-Normal": ".sqlite",
+        "DuckDB": ".duckdb",
+    }
     hashes = {}
     dbs = {}
     for eng, exe in exes.items():
         p = work_dir / f"val_{eng}{ext_map[eng]}"
         call_bin(exe, "write", p, n)
         dbs[eng] = p
-        if eng == "OpenDB":
+        if eng == "OpenDB-Full":
             p_ana = work_dir / "val_OpenDB_ana.odb"
             durable_copy(p, p_ana)
             call_bin(exe, "compact", p_ana, n)
             dbs["OpenDB-Analytics"] = p_ana
             dbs["OpenDB-Heap"] = p
+        elif eng in ("OpenDB-Fsync", "OpenDB-Normal"):
+            call_bin(exe, "compact", p, n)
 
     variant_execs = {
-        "OpenDB-Analytics": (exes["OpenDB"], dbs["OpenDB-Analytics"]),
-        "OpenDB-Heap": (exes["OpenDB"], dbs["OpenDB-Heap"]),
+        "OpenDB-Analytics": (exes["OpenDB-Full"], dbs["OpenDB-Analytics"]),
+        "OpenDB-Heap": (exes["OpenDB-Full"], dbs["OpenDB-Heap"]),
+        "OpenDB-Fsync": (exes["OpenDB-Fsync"], dbs["OpenDB-Fsync"]),
+        "OpenDB-Normal": (exes["OpenDB-Normal"], dbs["OpenDB-Normal"]),
         "SQLite-FullFsync": (exes["SQLite-FullFsync"], dbs["SQLite-FullFsync"]),
         "SQLite-Default": (exes["SQLite-Default"], dbs["SQLite-Default"]),
+        "SQLite-Normal": (exes["SQLite-Normal"], dbs["SQLite-Normal"]),
         "DuckDB": (exes["DuckDB"], dbs["DuckDB"]),
     }
 
@@ -299,19 +325,20 @@ def validate_equivalence(exes, work_dir: Path):
             qname = qobj["name"]
             assert qobj["rows"] == oracle_rows[qname], f"Oracle mismatch for {var} on {qname}:\ngot={qobj['rows']}\nexp={oracle_rows[qname]}"
             hashes.setdefault(qname, set()).add(qobj["fnv1a"])
+        call_bin(exe, "point_cold", dbp, n, probes=100)
         # Quick mutate + mixed parity sanity check
         m_copy = work_dir / f"val_mut_{var}{dbp.suffix}"
         durable_copy(dbp, m_copy)
         call_bin(exe, "mutate", m_copy, n, extra=10)
         mx_copy = work_dir / f"val_mix_{var}{dbp.suffix}"
         durable_copy(dbp, mx_copy)
-        mx = call_bin(exe, "mixed", mx_copy, n, repeats=4, extra=(1 if var == "OpenDB-Analytics" else 0))
+        mx = call_bin(exe, "mixed", mx_copy, n, repeats=4, extra=(1 if var in ("OpenDB-Analytics", "OpenDB-Fsync", "OpenDB-Normal") else 0))
         hashes.setdefault("mixed_url_top_50k", set()).add(mx["url_top_fnv1a"])
         hashes.setdefault("mixed_country_uv_50k", set()).add(mx["country_uv_fnv1a"])
 
     for qname, hset in hashes.items():
         assert len(hset) == 1, f"Hash divergence on 50k validation {qname}: {hset}"
-    print("[validate] PASSED: All 5 variants match Python sqlite3 oracle & FNV-1a hashes on 50,000 rows.", flush=True)
+    print(f"[validate] PASSED: All {len(variant_execs)} variants match Python sqlite3 oracle & FNV-1a hashes on 50,000 rows.", flush=True)
     return {"rows": n, "all_hashes_equal": True, "hashes": {k: next(iter(v)) for k, v in hashes.items()}}
 
 
@@ -330,6 +357,13 @@ def summarize(trials_data, rows):
                 ),
                 "point_p95_seconds": statistics.median(
                     sorted(vt["read"]["point_seconds"])[int(0.95 * (len(vt["read"]["point_seconds"]) - 1))]
+                    for vt in v_trials
+                ),
+                "point_cold_p50_seconds": statistics.median(
+                    statistics.median(vt["point_cold"]["point_cold_seconds"]) for vt in v_trials
+                ),
+                "point_cold_p95_seconds": statistics.median(
+                    sorted(vt["point_cold"]["point_cold_seconds"])[int(0.95 * (len(vt["point_cold"]["point_cold_seconds"]) - 1))]
                     for vt in v_trials
                 ),
                 "peak_rss_bytes": statistics.median(vt["read"]["peak_rss_bytes"] for vt in v_trials),
@@ -367,8 +401,7 @@ def summarize(trials_data, rows):
             s["read"]["warm_median_seconds"][q] = statistics.median(
                 statistics.median(vt["read"][f"{q}_seconds"]) for vt in v_trials
             )
-        # Write / compact info from parent base engine
-        base_eng = "OpenDB" if var.startswith("OpenDB") else var
+        base_eng = "OpenDB-Full" if var in ("OpenDB-Analytics", "OpenDB-Heap") else var
         w_trials = [t["writes"][base_eng] for t in trials_data]
         s["write"] = {
             "insert_commit_seconds": statistics.median(wt["insert_commit_seconds"] for wt in w_trials),
@@ -378,8 +411,8 @@ def summarize(trials_data, rows):
             "file_bytes": statistics.median(wt["file_bytes"] for wt in w_trials),
             "peak_rss_bytes": statistics.median(wt["peak_rss_bytes"] for wt in w_trials),
         }
-        if var == "OpenDB-Analytics":
-            c_trials = [t["compact"]["OpenDB"] for t in trials_data]
+        if var in ("OpenDB-Analytics", "OpenDB-Fsync", "OpenDB-Normal"):
+            c_trials = [t["compact"][var] for t in trials_data]
             s["compact"] = {
                 "compact_seconds": statistics.median(ct["compact_seconds"] for ct in c_trials),
                 "checkpoint_seconds": statistics.median(ct["checkpoint_seconds"] for ct in c_trials),
@@ -424,7 +457,15 @@ def main():
             vdir.mkdir()
             val_info = validate_equivalence(exes, vdir)
 
-        ext_map = {"OpenDB": ".odb", "SQLite-FullFsync": ".sqlite", "SQLite-Default": ".sqlite", "DuckDB": ".duckdb"}
+        ext_map = {
+            "OpenDB-Full": ".odb",
+            "OpenDB-Fsync": ".odb",
+            "OpenDB-Normal": ".odb",
+            "SQLite-FullFsync": ".sqlite",
+            "SQLite-Default": ".sqlite",
+            "SQLite-Normal": ".sqlite",
+            "DuckDB": ".duckdb",
+        }
         trials_data = []
 
         for trial_idx in range(args.trials):
@@ -444,43 +485,40 @@ def main():
                 assert wres["wal_bytes"] == 0, f"{eng} left non-zero WAL after checkpoint+close: {wres['wal_bytes']}"
                 writes[eng] = wres
 
-                if eng == "OpenDB":
+                def run_suite(var_name, exe_path, target_path, is_analytics_mixed):
+                    print(f"  [{var_name}] point_cold ({args.probes} probes) + read ({args.repeats} warm + cold + {args.probes} point)...", flush=True)
+                    pcres = call_bin(exe_path, "point_cold", target_path, args.rows, probes=args.probes)
+                    rres = call_bin(exe_path, "read", target_path, args.rows, repeats=args.repeats, probes=args.probes)
+
+                    mut_copy = tdir / f"mut_{var_name}{target_path.suffix}"
+                    durable_copy(target_path, mut_copy)
+                    print(f"  [{var_name}] mutate ({args.mutate_ops} UPDATE + {args.mutate_ops} DELETE)...", flush=True)
+                    mres = call_bin(exe_path, "mutate", mut_copy, args.rows, extra=args.mutate_ops)
+
+                    mix_copy = tdir / f"mix_{var_name}{target_path.suffix}"
+                    durable_copy(target_path, mix_copy)
+                    print(f"  [{var_name}] mixed HTAP ({args.mixed_steps} steps)...", flush=True)
+                    xres = call_bin(exe_path, "mixed", mix_copy, args.rows, repeats=args.mixed_steps, extra=(1 if is_analytics_mixed else 0))
+                    variants[var_name] = {"point_cold": pcres, "read": rres, "mutate": mres, "mixed": xres}
+
+                if eng == "OpenDB-Full":
                     ana_path = tdir / "OpenDB-Analytics.odb"
                     durable_copy(db_path, ana_path)
                     print(f"  [OpenDB-Analytics] compacting analytics tier...", flush=True)
-                    cres = call_bin(exes["OpenDB"], "compact", ana_path, args.rows)
+                    cres = call_bin(exes[eng], "compact", ana_path, args.rows)
                     assert cres["wal_bytes"] == 0, f"OpenDB-Analytics left non-zero WAL: {cres['wal_bytes']}"
-                    compact["OpenDB"] = cres
+                    compact["OpenDB-Analytics"] = cres
 
-                    # Measure OpenDB-Analytics and OpenDB-Heap read / mutate / mixed
-                    for var, vpath in (("OpenDB-Analytics", ana_path), ("OpenDB-Heap", db_path)):
-                        print(f"  [{var}] read ({args.repeats} warm + cold + {args.probes} point)...", flush=True)
-                        rres = call_bin(exes["OpenDB"], "read", vpath, args.rows, repeats=args.repeats, probes=args.probes)
-
-                        mut_copy = tdir / f"mut_{var}.odb"
-                        durable_copy(vpath, mut_copy)
-                        print(f"  [{var}] mutate ({args.mutate_ops} UPDATE + {args.mutate_ops} DELETE)...", flush=True)
-                        mres = call_bin(exes["OpenDB"], "mutate", mut_copy, args.rows, extra=args.mutate_ops)
-
-                        mix_copy = tdir / f"mix_{var}.odb"
-                        durable_copy(vpath, mix_copy)
-                        print(f"  [{var}] mixed HTAP ({args.mixed_steps} steps)...", flush=True)
-                        xres = call_bin(exes["OpenDB"], "mixed", mix_copy, args.rows, repeats=args.mixed_steps, extra=(1 if var == "OpenDB-Analytics" else 0))
-                        variants[var] = {"read": rres, "mutate": mres, "mixed": xres}
+                    run_suite("OpenDB-Analytics", exes[eng], ana_path, True)
+                    run_suite("OpenDB-Heap", exes[eng], db_path, False)
+                elif eng in ("OpenDB-Fsync", "OpenDB-Normal"):
+                    print(f"  [{eng}] compacting analytics tier...", flush=True)
+                    cres = call_bin(exes[eng], "compact", db_path, args.rows)
+                    assert cres["wal_bytes"] == 0, f"{eng} left non-zero WAL: {cres['wal_bytes']}"
+                    compact[eng] = cres
+                    run_suite(eng, exes[eng], db_path, True)
                 else:
-                    print(f"  [{eng}] read ({args.repeats} warm + cold + {args.probes} point)...", flush=True)
-                    rres = call_bin(exes[eng], "read", db_path, args.rows, repeats=args.repeats, probes=args.probes)
-
-                    mut_copy = tdir / f"mut_{eng}{ext_map[eng]}"
-                    durable_copy(db_path, mut_copy)
-                    print(f"  [{eng}] mutate ({args.mutate_ops} UPDATE + {args.mutate_ops} DELETE)...", flush=True)
-                    mres = call_bin(exes[eng], "mutate", mut_copy, args.rows, extra=args.mutate_ops)
-
-                    mix_copy = tdir / f"mix_{eng}{ext_map[eng]}"
-                    durable_copy(db_path, mix_copy)
-                    print(f"  [{eng}] mixed HTAP ({args.mixed_steps} steps)...", flush=True)
-                    xres = call_bin(exes[eng], "mixed", mix_copy, args.rows, repeats=args.mixed_steps, extra=0)
-                    variants[eng] = {"read": rres, "mutate": mres, "mixed": xres}
+                    run_suite(eng, exes[eng], db_path, False)
 
             # Verify identical FNV-1a query hashes across ALL 5 variants for this trial
             for q in ANALYTICAL_QUERIES:
@@ -513,13 +551,16 @@ def main():
                 "mixed_steps": args.mixed_steps,
                 "insert_batch_rows": 20,
                 "tx_rows": 1000,
-                "opendb_cache": "64 raw pages + 64 MiB decoded analytics cache; 256 MiB streaming aggregation budget",
+                "opendb_cache": "1024 default pages / PRAGMA cache_size=-65536 (16,384 pages = 64 MiB) + 128 MiB decoded analytics cache; 256 MiB streaming budget",
                 "sqlite_cache": "-65536 KiB (~64 MiB)",
                 "duckdb_config": "threads=1, memory_limit=1GB",
                 "durability": {
-                    "OpenDB": "WAL02 sync_all -> Darwin F_FULLFSYNC (fcntl F_FULLFSYNC) before commit ACK",
+                    "OpenDB-Analytics / OpenDB-Full": "WAL02 PRAGMA synchronous=FULL fullfsync=ON -> Darwin F_FULLFSYNC before commit ACK",
+                    "OpenDB-Fsync": "WAL02 PRAGMA synchronous=FULL fullfsync=OFF -> POSIX fsync() on commit & checkpoint",
+                    "OpenDB-Normal": "WAL02 PRAGMA synchronous=NORMAL -> skip per-commit sync, F_FULLFSYNC on checkpoint",
                     "SQLite-FullFsync": "WAL synchronous=FULL fullfsync=ON checkpoint_fullfsync=ON wal_autocheckpoint=0",
                     "SQLite-Default": "WAL synchronous=FULL fullfsync=OFF checkpoint_fullfsync=OFF wal_autocheckpoint=0",
+                    "SQLite-Normal": "WAL synchronous=NORMAL fullfsync=OFF checkpoint_fullfsync=OFF wal_autocheckpoint=0",
                     "DuckDB": "Single-file storage with default WAL durability",
                     "MySQL": "Not installed on host (see build.mysql_status); omitted rather than fabricated",
                 },

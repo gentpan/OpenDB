@@ -21,6 +21,34 @@ fn sync_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn sync_file(file: &File, mode: crate::SyncMode) -> std::io::Result<()> {
+    match mode {
+        crate::SyncMode::Full => file.sync_all(),
+        crate::SyncMode::Fsync => {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::fd::AsRawFd;
+                #[allow(unsafe_code)]
+                unsafe extern "C" {
+                    fn fsync(fd: i32) -> i32;
+                }
+                // SAFETY: `file` owns an open, valid file descriptor for the call duration.
+                #[allow(unsafe_code)]
+                let rc = unsafe { fsync(file.as_raw_fd()) };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                file.sync_data()
+            }
+        }
+        crate::SyncMode::Normal | crate::SyncMode::Off => Ok(()),
+    }
+}
+
 pub(crate) fn remove_empty_wal(path: &Path) -> Result<()> {
     match fs::metadata(path) {
         Ok(meta) if meta.len() == 0 => {
@@ -145,9 +173,10 @@ fn finish_wal_append(
     page_ids: impl IntoIterator<Item = u64>,
     header_len: usize,
     target_len: usize,
+    sync_mode: crate::SyncMode,
 ) -> Result<()> {
     point("before_wal_sync")?;
-    state.file.sync_all()?;
+    sync_file(&state.file, sync_mode)?;
     point("after_wal_sync")?;
     let images =
         state.bytes + header_len + opendb_wal::ENVELOPE_SIZE + opendb_wal::PAGE_IMAGES_OFFSET;
@@ -169,6 +198,7 @@ pub(crate) fn append(
     page_ids: impl IntoIterator<Item = u64>,
     bytes: &[u8],
     directory_synced: &mut bool,
+    sync_mode: crate::SyncMode,
 ) -> Result<()> {
     let (state, header, target_len) =
         prepare_wal_append(path, state, base, bytes.len(), directory_synced)?;
@@ -186,11 +216,12 @@ pub(crate) fn append(
         }
         state.file.write_all(bytes)?;
     }
-    finish_wal_append(state, page_ids, header.len(), target_len)
+    finish_wal_append(state, page_ids, header.len(), target_len, sync_mode)
 }
 
 /// Streams a large wrapped WAL frame directly to the WAL file without buffering
 /// the entire multi-megabyte frame in heap memory.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_streamed(
     path: &Path,
     state: &mut Option<WalState>,
@@ -199,6 +230,7 @@ pub(crate) fn append_streamed(
     pages: &[&Page],
     cipher: Option<&crate::crypto::PageCipher>,
     directory_synced: &mut bool,
+    sync_mode: crate::SyncMode,
 ) -> Result<()> {
     let frame_bytes = opendb_wal::wrapped_frame_size(pages.len())?;
     let (state, header, target_len) =
@@ -216,7 +248,13 @@ pub(crate) fn append_streamed(
         })?;
         writer.flush()?;
     }
-    finish_wal_append(state, pages.iter().map(|p| p.id), header_len, target_len)
+    finish_wal_append(
+        state,
+        pages.iter().map(|p| p.id),
+        header_len,
+        target_len,
+        sync_mode,
+    )
 }
 
 pub(crate) fn checkpoint(
@@ -224,11 +262,24 @@ pub(crate) fn checkpoint(
     state: &mut WalState,
     expected: &Header,
     cipher: Option<&crate::crypto::PageCipher>,
+    sync_mode: crate::SyncMode,
 ) -> Result<()> {
-    merge_and_apply_stream(file, &mut state.file, Some((state.bytes, expected)), cipher)?;
+    let apply_sync = if sync_mode == crate::SyncMode::Normal {
+        state.file.sync_all()?;
+        crate::SyncMode::Full
+    } else {
+        sync_mode
+    };
+    merge_and_apply_stream(
+        file,
+        &mut state.file,
+        Some((state.bytes, expected)),
+        cipher,
+        apply_sync,
+    )?;
     point("before_wal_clear")?;
     state.file.set_len(0)?;
-    state.file.sync_all()?;
+    sync_file(&state.file, apply_sync)?;
     point("after_wal_clear")?;
     Ok(())
 }
@@ -280,12 +331,12 @@ pub(crate) fn recover_with_cipher(
         false
     };
     if is_stream {
-        merge_and_apply_stream(file, &mut wal, None, cipher)?;
+        merge_and_apply_stream(file, &mut wal, None, cipher, crate::SyncMode::Full)?;
     } else {
         let bytes = read_wal(&mut wal)?;
         if let Some(batch) = opendb_wal::decode(&bytes)? {
             validate_with_cipher(file, &batch, cipher)?;
-            apply(file, &batch)?;
+            apply(file, &batch, crate::SyncMode::Full)?;
         }
     }
     // An incomplete tail never reaches main-file writes. A full frame is redoable.
@@ -301,6 +352,7 @@ fn merge_and_apply_stream(
     wal: &mut File,
     expected_live: Option<(usize, &Header)>,
     cipher: Option<&crate::crypto::PageCipher>,
+    sync_mode: crate::SyncMode,
 ) -> Result<()> {
     let wal_len_u64 = wal.metadata()?.len();
     if wal_len_u64 > MAX_WAL_BYTES as u64 {
@@ -455,7 +507,14 @@ fn merge_and_apply_stream(
     if scanned.frame_count == 0 {
         return Ok(());
     }
-    apply_stream_offsets(file, wal, &latest_pages, 1 - anchor_slot, &current.encode())
+    apply_stream_offsets(
+        file,
+        wal,
+        &latest_pages,
+        1 - anchor_slot,
+        &current.encode(),
+        sync_mode,
+    )
 }
 
 fn read_wal_page_at(wal: &mut File, offset: u64, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
@@ -478,6 +537,7 @@ fn apply_stream_offsets(
     pages: &BTreeMap<u64, u64>,
     header_slot: u64,
     header: &[u8; PAGE_SIZE],
+    sync_mode: crate::SyncMode,
 ) -> Result<()> {
     let mut buf = [0u8; PAGE_SIZE];
     for (&id, &wal_offset) in pages {
@@ -488,7 +548,7 @@ fn apply_stream_offsets(
         file.write_all(&buf[128..])?;
         point("after_page_write")?;
     }
-    write_committed_headers(file, header_slot, header)
+    write_committed_headers(file, header_slot, header, sync_mode)
 }
 
 #[cfg(not(test))]
@@ -498,6 +558,7 @@ fn apply_stream_offsets(
     pages: &BTreeMap<u64, u64>,
     header_slot: u64,
     header: &[u8; PAGE_SIZE],
+    sync_mode: crate::SyncMode,
 ) -> Result<()> {
     const MAX_RUN_PAGES: usize = 256;
     let mut run_buf = Vec::with_capacity(MAX_RUN_PAGES.min(pages.len().max(1)) * PAGE_SIZE);
@@ -534,7 +595,7 @@ fn apply_stream_offsets(
         expected_next = id + 1;
     }
     flush_run(file, run_start, &mut run_buf)?;
-    write_committed_headers(file, header_slot, header)
+    write_committed_headers(file, header_slot, header, sync_mode)
 }
 
 fn validate_with_cipher(
@@ -619,7 +680,7 @@ fn validate_with_cipher(
     Ok(())
 }
 
-fn apply(file: &mut File, batch: &Batch) -> Result<()> {
+fn apply(file: &mut File, batch: &Batch, sync_mode: crate::SyncMode) -> Result<()> {
     for (id, bytes) in &batch.pages {
         file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
         file.write_all(&bytes[..128])?;
@@ -627,7 +688,7 @@ fn apply(file: &mut File, batch: &Batch) -> Result<()> {
         file.write_all(&bytes[128..])?;
         point("after_page_write")?;
     }
-    write_committed_headers(file, batch.header_slot, &batch.header)
+    write_committed_headers(file, batch.header_slot, &batch.header, sync_mode)
 }
 
 #[cfg(test)]
@@ -635,6 +696,7 @@ fn write_committed_headers(
     file: &mut File,
     header_slot: u64,
     header: &[u8; PAGE_SIZE],
+    sync_mode: crate::SyncMode,
 ) -> Result<()> {
     point("after_data_write")?;
     file.seek(SeekFrom::Start(header_slot * PAGE_SIZE as u64))?;
@@ -645,7 +707,7 @@ fn write_committed_headers(
     // The already-synchronized redo frame protects both data pages and this
     // first header, including storage reordering them before this shared sync.
     // Keep the other old header intact until this complete state is durable.
-    file.sync_all()?;
+    sync_file(file, sync_mode)?;
     point("after_header_sync")?;
     // Keep two copies of the latest committed root/count before clearing redo.
     // The first copy is durable before the previous metadata is overwritten.
@@ -653,7 +715,7 @@ fn write_committed_headers(
     file.write_all(&header[..128])?;
     point("mid_mirror_write")?;
     file.write_all(&header[128..])?;
-    file.sync_all()?;
+    sync_file(file, sync_mode)?;
     point("after_mirror_sync")?;
     Ok(())
 }
@@ -663,16 +725,17 @@ fn write_committed_headers(
     file: &mut File,
     header_slot: u64,
     header: &[u8; PAGE_SIZE],
+    sync_mode: crate::SyncMode,
 ) -> Result<()> {
     point("after_data_write")?;
     file.seek(SeekFrom::Start(header_slot * PAGE_SIZE as u64))?;
     file.write_all(header)?;
-    file.sync_all()?;
+    sync_file(file, sync_mode)?;
     // Keep two copies of the latest committed root/count before clearing redo.
     // The first copy is durable before the previous metadata is overwritten.
     file.seek(SeekFrom::Start((1 - header_slot) * PAGE_SIZE as u64))?;
     file.write_all(header)?;
-    file.sync_all()?;
+    sync_file(file, sync_mode)?;
     Ok(())
 }
 

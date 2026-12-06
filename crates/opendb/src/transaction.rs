@@ -211,6 +211,22 @@ impl View<'_> {
         self.columns.insert_deletion_bits(key, bits.clone());
         Ok(bits)
     }
+    #[inline]
+    pub fn has_cached_analytics_entry(&self, table_id: u64, seg_id: u64) -> bool {
+        let identity = (table_id, seg_id | opendb_column::COLD_RECORD_FLAG);
+        self.columns.has_entry(identity)
+    }
+    #[inline]
+    pub fn with_covered_analytics<R>(
+        &self,
+        table_id: u64,
+        seg_id: u64,
+        req: &[bool],
+        f: impl FnOnce(&crate::ColumnBatch) -> Result<R>,
+    ) -> Option<Result<R>> {
+        let identity = (table_id, seg_id | opendb_column::COLD_RECORD_FLAG);
+        self.columns.with_covered_batch(identity, req, f)
+    }
     pub fn has_cached_analytics(
         &self,
         table_id: u64,

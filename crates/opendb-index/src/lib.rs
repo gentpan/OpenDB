@@ -833,7 +833,7 @@ impl BTree {
                 return Err(Error::Corrupt("B+Tree cycle".into()));
             }
             visited[depth] = id;
-            let step = if depth <= 1 {
+            let step = if depth <= 1 && !store.has_zero_copy_store() {
                 store.with_page(id, |page| Node::step(page, self.anchor, key))?
             } else {
                 store.with_point_page(id, |kind, payload| {

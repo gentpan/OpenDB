@@ -1497,7 +1497,14 @@ pub(crate) fn get_cold_row_projected(
             return Ok(None);
         }
     }
-    if view.has_cached_analytics(table.id, segment_id, retained)
+    if let Some(res) =
+        view.with_covered_analytics(table.id, segment_id, retained.unwrap_or(&[]), |batch| {
+            batch.row(row_idx)
+        })
+    {
+        return Ok(Some(res?));
+    }
+    if view.has_cached_analytics_entry(table.id, segment_id)
         || view.record_cold_point_lookup(table.id, segment_id)
     {
         let batch = view.load_analytics_column(table.id, segment_id, seg.segment, retained)?;
@@ -1551,7 +1558,17 @@ pub(crate) fn get_cold_row_projected_point_into(
     for &idx in proj_cols {
         need[idx] = true;
     }
-    if view.has_cached_analytics(table_id, segment_id, Some(need))
+    if let Some(res) = view.with_covered_analytics(table_id, segment_id, need, |batch| {
+        let batch_cols = batch.columns();
+        let pk_val = batch_cols[pk_col].value(row_idx)?;
+        for (slot, &idx) in out_values.iter_mut().zip(proj_cols) {
+            *slot = batch_cols[idx].value(row_idx)?;
+        }
+        Ok(pk_val)
+    }) {
+        return Ok(Some(res?));
+    }
+    if view.has_cached_analytics_entry(table_id, segment_id)
         || view.record_cold_point_lookup(table_id, segment_id)
     {
         let batch = view.load_analytics_column(table_id, segment_id, seg.segment, Some(need))?;
