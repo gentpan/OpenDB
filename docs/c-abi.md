@@ -2,7 +2,7 @@
 
 实现位置：`crates/opendb-ffi`。声明：`crates/opendb-ffi/include/opendb.h`。
 输出动态库、静态库和Rust库。当前提供类型建表/写入/点查，以及 SQL DDL/CRUD/查询/事务和参数执行。SQL 子集限制见 sql-spec.md。
-另提供只读流式回调与取消；examples/c/streaming.c验证相关生命周期。这是M6的一部分，Python/Go/移动端SDK尚未完成。初步Node SDK已另用napi-sys直接接Rust API，见bindings/node/README.md。
+另提供只读流式回调与取消；`examples/c/streaming.c` 验证相关生命周期。Python（`bindings/python`）、Go（`bindings/go`）、Node.js（`bindings/node`）与 C11 示例（含 `arrow.c` 与 `encryption.c`）均已完整实现并接入验证。
 
 ## 构建与调用
 
@@ -23,8 +23,10 @@ macOS输出`libopendb_ffi.dylib`，Linux输出`libopendb_ffi.so`，默认位于`
 | 函数 | 行为 |
 | --- | --- |
 | odb_create / odb_open | UTF-8路径，不透明数据库句柄，打开时自动恢复WAL |
+| odb_create_with_options / odb_open_with_options | 通过 `odb_open_options_t` 配置缓存大小、`busy_timeout_ms`、`passphrase` 或 32-byte `raw_key` 静态加密 |
 | odb_close | 丢弃未提交修改并检查点，始终消耗非NULL句柄 |
 | odb_begin / odb_commit / odb_rollback | 单事务生命周期 |
+| odb_savepoint / odb_release_savepoint / odb_rollback_to_savepoint | 事务内命名保存点创建、释放与局部回滚 |
 | odb_checkpoint | 清理已检查点空日志 |
 | odb_backup / odb_backup_with_cancellation | 一致性单文件备份，拒绝覆盖/活跃事务，可协作取消 |
 | odb_info | ABI/文件版本、页数、目录根、generation和UUID |
@@ -36,6 +38,8 @@ macOS输出`libopendb_ffi.dylib`，Linux输出`libopendb_ffi.so`，默认位于`
 | odb_statement_execute / odb_statement_free | 重复执行时重新绑定当前连接、显式释放语句 |
 | odb_result_shape / odb_result_column | 行列数、影响行数、输出列名/类型/可空信息 |
 | odb_result_row / odb_result_free | 克隆独立行句柄、释放结果 |
+| odb_result_export_arrow / odb_result_export_arrow_stream | 导出 Apache Arrow C Data Interface（`ArrowSchema` + `ArrowArray`）与流式接口（`ArrowArrayStream`） |
+| odb_arrow_schema_{new,free} / odb_arrow_array_{new,free} / odb_arrow_stream_{new,free} | 为 FFI 调用方安全分配与释放 Arrow C 结构体外壳 |
 | odb_create_table | C列数组，严格类型，可选单列非空整数主键 |
 | odb_insert | 值数组，返回RecordId |
 | odb_get_by_key | 主键点查，无匹配时成功且输出行句柄为NULL |
@@ -86,3 +90,9 @@ C11客户端实际验证建表、事务提交/回滚、唯一约束、跨句柄�
 另验证备份重开/独立写入、拒绝覆盖/活跃事务、取消 token 生命周期、预取消及源句柄继续正常。
 文本包含NUL、BLOB包含0/255、f64负零位模式均逐字节核对；输出行在数据库关闭后读取再释放。
 Rust单测另验证NULL输入、错误值和panic捕获。此后仍需Miri/内存检测、更多错误路径及完整ABI兼容测试。
+
+`odb_read_snapshot(writer, &reader)` captures an independent committed read-only
+handle when no writer transaction is active. It may execute on a separate thread
+while the sole writer commits. Close it with `odb_close`; all mutation APIs reject
+it. The retention and lifetime limits are documented in transactions.md. This is
+an additive ABI symbol; clients requiring it must use a matching library.

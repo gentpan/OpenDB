@@ -4,7 +4,7 @@ use opendb_wal::{Batch, MAX_WAL_BYTES};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -39,35 +39,56 @@ pub(crate) struct WalState {
     pages: HashMap<u64, u64>,
 }
 impl WalState {
-    pub(crate) fn read_page(&mut self, id: u64) -> Result<Option<Page>> {
+    pub(crate) fn contains_page(&self, id: u64) -> bool {
+        self.pages.contains_key(&id)
+    }
+    pub(crate) fn snapshot_pages(
+        &mut self,
+        cipher: Option<&crate::crypto::PageCipher>,
+    ) -> Result<BTreeMap<u64, std::sync::Arc<Page>>> {
+        let ids = self.pages.keys().copied().collect::<Vec<_>>();
+        let mut pages = BTreeMap::new();
+        for id in ids {
+            pages.insert(
+                id,
+                std::sync::Arc::new(
+                    self.read_page(id, cipher)?
+                        .ok_or_else(|| Error::Corrupt("missing live WAL snapshot page".into()))?,
+                ),
+            );
+        }
+        Ok(pages)
+    }
+    pub(crate) fn read_page(
+        &self,
+        id: u64,
+        cipher: Option<&crate::crypto::PageCipher>,
+    ) -> Result<Option<Page>> {
         let Some(offset) = self.pages.get(&id) else {
             return Ok(None);
         };
         let mut bytes = [0; PAGE_SIZE];
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            use std::os::unix::fs::FileExt;
-            self.file.read_exact_at(&mut bytes, *offset)?;
+            crate::read_exact_at_file(&self.file, &mut bytes, *offset)?;
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
-            self.file.seek(SeekFrom::Start(*offset))?;
-            self.file.read_exact(&mut bytes)?;
+            let mut file = &self.file;
+            file.seek(SeekFrom::Start(*offset))?;
+            file.read_exact(&mut bytes)?;
         }
-        Ok(Some(Page::decode(bytes, id)?))
+        Ok(Some(crate::format::decode_page(cipher, bytes, id)?))
     }
 }
 
-/// Publish only after the complete frame has been synchronized. The index is
-/// transient and reconstructible; it never replaces the durable WAL contents.
-pub(crate) fn append(
+fn prepare_wal_append<'a>(
     path: &Path,
-    state: &mut Option<WalState>,
+    state: &'a mut Option<WalState>,
     base: &Header,
-    batch: &Batch,
-    bytes: &[u8],
+    frame_bytes: usize,
     directory_synced: &mut bool,
-) -> Result<()> {
+) -> Result<(&'a mut WalState, Vec<u8>, usize)> {
     if state.is_none() {
         let (wal, created) = match OpenOptions::new()
             .read(true)
@@ -106,9 +127,9 @@ pub(crate) fn append(
     let target_len = state
         .bytes
         .checked_add(header.len())
-        .and_then(|n| n.checked_add(bytes.len()))
+        .and_then(|n| n.checked_add(frame_bytes))
         .filter(|n| *n <= MAX_WAL_BYTES)
-        .ok_or_else(|| Error::Invalid("WAL stream exceeds 64 MiB".into()))?;
+        .ok_or_else(|| Error::Invalid("WAL stream exceeds 512 MiB".into()))?;
     if state.file.metadata()?.len() != state.bytes as u64 {
         return Err(Error::Corrupt(
             "WAL size changed while database is open".into(),
@@ -116,43 +137,95 @@ pub(crate) fn append(
     }
     state.file.seek(SeekFrom::Start(state.bytes as u64))?;
     point("before_wal_write")?;
-    state.file.write_all(&header)?;
-    state.file.write_all(&bytes[..bytes.len() / 2])?;
-    point("mid_wal_write")?;
-    state.file.write_all(&bytes[bytes.len() / 2..])?;
+    Ok((state, header, target_len))
+}
+
+fn finish_wal_append(
+    state: &mut WalState,
+    page_ids: impl IntoIterator<Item = u64>,
+    header_len: usize,
+    target_len: usize,
+) -> Result<()> {
     point("before_wal_sync")?;
     state.file.sync_all()?;
     point("after_wal_sync")?;
     let images =
-        state.bytes + header.len() + opendb_wal::ENVELOPE_SIZE + opendb_wal::PAGE_IMAGES_OFFSET;
-    for (index, (id, _)) in batch.pages.iter().enumerate() {
+        state.bytes + header_len + opendb_wal::ENVELOPE_SIZE + opendb_wal::PAGE_IMAGES_OFFSET;
+    for (index, id) in page_ids.into_iter().enumerate() {
         state
             .pages
-            .insert(*id, (images + index * (8 + PAGE_SIZE) + 8) as u64);
+            .insert(id, (images + index * (8 + PAGE_SIZE) + 8) as u64);
     }
     state.bytes = target_len;
     Ok(())
 }
 
-pub(crate) fn checkpoint(file: &mut File, state: &mut WalState, expected: &Header) -> Result<()> {
-    state.file.seek(SeekFrom::Start(0))?;
-    let bytes = read_wal(&mut state.file)?;
-    if bytes.len() != state.bytes {
-        return Err(Error::Corrupt("WAL size changed before checkpoint".into()));
+/// Publish only after the complete frame has been synchronized. The index is
+/// transient and reconstructible; it never replaces the durable WAL contents.
+pub(crate) fn append(
+    path: &Path,
+    state: &mut Option<WalState>,
+    base: &Header,
+    page_ids: impl IntoIterator<Item = u64>,
+    bytes: &[u8],
+    directory_synced: &mut bool,
+) -> Result<()> {
+    let (state, header, target_len) =
+        prepare_wal_append(path, state, base, bytes.len(), directory_synced)?;
+    #[cfg(test)]
+    {
+        state.file.write_all(&header)?;
+        state.file.write_all(&bytes[..bytes.len() / 2])?;
+        point("mid_wal_write")?;
+        state.file.write_all(&bytes[bytes.len() / 2..])?;
     }
-    let stream = opendb_wal::decode_stream(&bytes)?
-        .ok_or_else(|| Error::Corrupt("incomplete live WAL header".into()))?;
-    if stream.committed_bytes != bytes.len() {
-        return Err(Error::Corrupt("incomplete live WAL transaction".into()));
+    #[cfg(not(test))]
+    {
+        if !header.is_empty() {
+            state.file.write_all(&header)?;
+        }
+        state.file.write_all(bytes)?;
     }
-    let batch = merge_stream(file, stream)?
-        .ok_or_else(|| Error::Corrupt("live WAL has no committed transaction".into()))?;
-    if Header::decode(&batch.header)? != *expected {
-        return Err(Error::Corrupt(
-            "live WAL differs from published logical metadata".into(),
-        ));
+    finish_wal_append(state, page_ids, header.len(), target_len)
+}
+
+/// Streams a large wrapped WAL frame directly to the WAL file without buffering
+/// the entire multi-megabyte frame in heap memory.
+pub(crate) fn append_streamed(
+    path: &Path,
+    state: &mut Option<WalState>,
+    base: &Header,
+    meta: &opendb_wal::FrameMeta,
+    pages: &[&Page],
+    cipher: Option<&crate::crypto::PageCipher>,
+    directory_synced: &mut bool,
+) -> Result<()> {
+    let frame_bytes = opendb_wal::wrapped_frame_size(pages.len())?;
+    let (state, header, target_len) =
+        prepare_wal_append(path, state, base, frame_bytes, directory_synced)?;
+    let header_len = header.len();
+    {
+        let mut writer = BufWriter::with_capacity(256 * 1024, &mut state.file);
+        if !header.is_empty() {
+            writer.write_all(&header)?;
+        }
+        opendb_wal::encode_wrapped_pages_to_writer(&mut writer, meta, pages.len(), |idx, dst| {
+            let page = pages[idx];
+            crate::format::encode_page_into(cipher, page, dst)?;
+            Ok(page.id)
+        })?;
+        writer.flush()?;
     }
-    apply(file, &batch)?;
+    finish_wal_append(state, pages.iter().map(|p| p.id), header_len, target_len)
+}
+
+pub(crate) fn checkpoint(
+    file: &mut File,
+    state: &mut WalState,
+    expected: &Header,
+    cipher: Option<&crate::crypto::PageCipher>,
+) -> Result<()> {
+    merge_and_apply_stream(file, &mut state.file, Some((state.bytes, expected)), cipher)?;
     point("before_wal_clear")?;
     state.file.set_len(0)?;
     state.file.sync_all()?;
@@ -174,75 +247,178 @@ fn read_wal(wal: &mut File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[allow(dead_code)]
 pub(crate) fn recover(file: &mut File, path: &Path) -> Result<()> {
+    recover_with_cipher(file, path, None)
+}
+
+pub(crate) fn recover_with_cipher(
+    file: &mut File,
+    path: &Path,
+    cipher: Option<&crate::crypto::PageCipher>,
+) -> Result<()> {
     let mut wal = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(wal) => wal,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let bytes = read_wal(&mut wal)?;
-    if bytes.starts_with(opendb_wal::STREAM_MAGIC) {
-        if let Some(stream) = opendb_wal::decode_stream(&bytes)?
-            && let Some(batch) = merge_stream(file, stream)?
-        {
+    let len = wal.metadata()?.len();
+    if len > MAX_WAL_BYTES as u64 {
+        return Err(Error::Corrupt("WAL exceeds size limit".into()));
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    let mut magic = [0u8; 8];
+    let is_stream = if len >= 8 {
+        wal.seek(SeekFrom::Start(0))?;
+        wal.read_exact(&mut magic)?;
+        wal.seek(SeekFrom::Start(0))?;
+        &magic == opendb_wal::STREAM_MAGIC
+    } else {
+        wal.seek(SeekFrom::Start(0))?;
+        false
+    };
+    if is_stream {
+        merge_and_apply_stream(file, &mut wal, None, cipher)?;
+    } else {
+        let bytes = read_wal(&mut wal)?;
+        if let Some(batch) = opendb_wal::decode(&bytes)? {
+            validate_with_cipher(file, &batch, cipher)?;
             apply(file, &batch)?;
         }
-    } else if let Some(batch) = opendb_wal::decode(&bytes)? {
-        validate(file, &batch)?;
-        apply(file, &batch)?;
     }
     // An incomplete tail never reaches main-file writes. A full frame is redoable.
-    if !bytes.is_empty() {
-        wal.set_len(0)?;
-        wal.sync_all()?;
-    }
+    wal.set_len(0)?;
+    wal.sync_all()?;
     Ok(())
 }
 
-/// Validate the entire chain and physical base/target metadata before touching
-/// the main file. A checkpoint writes only each page's newest committed image.
-fn merge_stream(file: &mut File, stream: opendb_wal::Stream) -> Result<Option<Batch>> {
-    let base = Header::decode(&stream.base_header)?;
-    let mut current = base.clone();
-    let mut pages = BTreeMap::new();
-    let mut targets = BTreeMap::from([(base.generation, base.clone())]);
-    for batch in &stream.batches {
-        let target = Header::decode(&batch.header)?;
-        if batch.uuid != base.uuid
-            || target.uuid != base.uuid
-            || batch.base_generation != current.generation
-            || current.generation.checked_add(1) != Some(batch.target_generation)
-            || target.generation != batch.target_generation
-            || target.page_count != batch.page_count
-            || target.catalog_root != batch.catalog_root
-            || target.page_count < current.page_count
-            || target.features & current.features != current.features
-        {
+/// Validate the entire stream incrementally using fixed buffers and apply only
+/// each page's newest committed image directly from WAL offsets.
+fn merge_and_apply_stream(
+    file: &mut File,
+    wal: &mut File,
+    expected_live: Option<(usize, &Header)>,
+    cipher: Option<&crate::crypto::PageCipher>,
+) -> Result<()> {
+    let wal_len_u64 = wal.metadata()?.len();
+    if wal_len_u64 > MAX_WAL_BYTES as u64 {
+        return Err(Error::Corrupt("oversized WAL stream".into()));
+    }
+    let file_len = wal_len_u64 as usize;
+    if let Some((expected_bytes, _)) = expected_live
+        && file_len != expected_bytes
+    {
+        return Err(Error::Corrupt("WAL size changed before checkpoint".into()));
+    }
+    wal.seek(SeekFrom::Start(0))?;
+
+    let mut latest_pages: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut targets: BTreeMap<u64, Header> = BTreeMap::new();
+    let mut base_hdr: Option<Header> = None;
+    let mut current_hdr: Option<Header> = None;
+    let mut seen: HashSet<u64> = HashSet::new();
+
+    let scanned = {
+        let mut reader = BufReader::with_capacity(256 * 1024, &mut *wal);
+        opendb_wal::scan_stream(
+            &mut reader,
+            file_len,
+            |_, id, image| crate::format::validate_page_image(cipher, *image, id),
+            |raw_base, meta, frame_offsets| {
+                if base_hdr.is_none() {
+                    let base = Header::decode(raw_base)?;
+                    if (base.features & crate::format::FEATURE_ENCRYPTED != 0) != cipher.is_some()
+                        || cipher.is_some_and(|c| !c.verify_key_check(&base.key_check))
+                    {
+                        return Err(Error::Corrupt("WAL encryption metadata mismatch".into()));
+                    }
+                    targets.insert(base.generation, base.clone());
+                    current_hdr = Some(base.clone());
+                    base_hdr = Some(base);
+                }
+                let base = base_hdr.as_ref().expect("base header initialized");
+                let current = current_hdr.as_ref().expect("current header initialized");
+                let target = Header::decode(&meta.header)?;
+                if (target.features & crate::format::FEATURE_ENCRYPTED != 0) != cipher.is_some()
+                    || cipher.is_some_and(|c| !c.verify_key_check(&target.key_check))
+                {
+                    return Err(Error::Corrupt(
+                        "WAL target encryption metadata mismatch".into(),
+                    ));
+                }
+                if meta.uuid != base.uuid
+                    || target.uuid != base.uuid
+                    || meta.base_generation != current.generation
+                    || current.generation.checked_add(1) != Some(meta.target_generation)
+                    || target.generation != meta.target_generation
+                    || target.page_count != meta.page_count
+                    || target.catalog_root != meta.catalog_root
+                    || target.page_count < current.page_count
+                    || target.features & current.features != current.features
+                {
+                    return Err(Error::Corrupt(
+                        "WAL transaction chain or metadata mismatch".into(),
+                    ));
+                }
+                seen.clear();
+                seen.reserve(frame_offsets.len());
+                for &(id, wal_offset) in frame_offsets {
+                    if id < 2 || id >= target.page_count || !seen.insert(id) {
+                        return Err(Error::Corrupt("WAL duplicate or out-of-range page".into()));
+                    }
+                    latest_pages.insert(id, wal_offset);
+                }
+                if target.page_count - current.page_count > frame_offsets.len() as u64 {
+                    return Err(Error::Corrupt("WAL omits allocated pages".into()));
+                }
+                for id in current.page_count..target.page_count {
+                    if !seen.contains(&id) {
+                        return Err(Error::Corrupt("WAL missing allocated page image".into()));
+                    }
+                }
+                targets.insert(target.generation, target.clone());
+                current_hdr = Some(target);
+                Ok(())
+            },
+        )?
+    };
+
+    let Some(scanned) = scanned else {
+        if expected_live.is_some() {
+            return Err(Error::Corrupt("incomplete live WAL header".into()));
+        }
+        return Ok(());
+    };
+
+    let base = match base_hdr {
+        Some(base) => base,
+        None => {
+            let base = Header::decode(&scanned.base_header)?;
+            targets.insert(base.generation, base.clone());
+            current_hdr = Some(base.clone());
+            base
+        }
+    };
+    let current = current_hdr.expect("current header initialized");
+
+    if let Some((expected_bytes, expected)) = expected_live {
+        if scanned.committed_bytes != expected_bytes {
+            return Err(Error::Corrupt("incomplete live WAL transaction".into()));
+        }
+        if scanned.frame_count == 0 {
             return Err(Error::Corrupt(
-                "WAL transaction chain or metadata mismatch".into(),
+                "live WAL has no committed transaction".into(),
             ));
         }
-        let mut seen = HashSet::new();
-        for (id, image) in &batch.pages {
-            if *id < 2 || *id >= target.page_count || !seen.insert(*id) {
-                return Err(Error::Corrupt("WAL duplicate or out-of-range page".into()));
-            }
-            Page::validate_image(*image, *id)?;
-            // Borrow validated frame images while assembling the latest-page
-            // map. Inline 4 KiB map values otherwise multiply checkpoint memory.
-            pages.insert(*id, image);
+        if &current != expected {
+            return Err(Error::Corrupt(
+                "live WAL differs from published logical metadata".into(),
+            ));
         }
-        if target.page_count - current.page_count > batch.pages.len() as u64 {
-            return Err(Error::Corrupt("WAL omits allocated pages".into()));
-        }
-        for id in current.page_count..target.page_count {
-            if !seen.contains(&id) {
-                return Err(Error::Corrupt("WAL missing allocated page image".into()));
-            }
-        }
-        targets.insert(target.generation, target.clone());
-        current = target;
     }
+
     let mut anchor: Option<(u64, u64)> = None;
     for slot in 0..2 {
         let mut bytes = [0; PAGE_SIZE];
@@ -276,23 +452,104 @@ fn merge_stream(file: &mut File, stream: opendb_wal::Stream) -> Result<Option<Ba
     }
     let (anchor_slot, _) =
         anchor.ok_or_else(|| Error::Corrupt("no physical metadata matches WAL stream".into()))?;
-    Ok(stream.batches.last().map(|_| Batch {
-        uuid: base.uuid,
-        base_generation: base.generation,
-        target_generation: current.generation,
-        page_count: current.page_count,
-        catalog_root: current.catalog_root,
-        // Logical slots can flip many times while the physical base stays put.
-        // Preserve a validated physical header until the new state is durable,
-        // including when its peer is corrupt or predates the WAL base.
-        header_slot: 1 - anchor_slot,
-        header: current.encode(),
-        pages: pages.into_iter().map(|(id, image)| (id, *image)).collect(),
-    }))
+    if scanned.frame_count == 0 {
+        return Ok(());
+    }
+    apply_stream_offsets(file, wal, &latest_pages, 1 - anchor_slot, &current.encode())
 }
 
-fn validate(file: &mut File, batch: &Batch) -> Result<()> {
+fn read_wal_page_at(wal: &mut File, offset: u64, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
+    #[cfg(any(unix, windows))]
+    {
+        crate::read_exact_at_file(wal, out, offset)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        wal.seek(SeekFrom::Start(offset))?;
+        wal.read_exact(out)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn apply_stream_offsets(
+    file: &mut File,
+    wal: &mut File,
+    pages: &BTreeMap<u64, u64>,
+    header_slot: u64,
+    header: &[u8; PAGE_SIZE],
+) -> Result<()> {
+    let mut buf = [0u8; PAGE_SIZE];
+    for (&id, &wal_offset) in pages {
+        read_wal_page_at(wal, wal_offset, &mut buf)?;
+        file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
+        file.write_all(&buf[..128])?;
+        point("mid_page_write")?;
+        file.write_all(&buf[128..])?;
+        point("after_page_write")?;
+    }
+    write_committed_headers(file, header_slot, header)
+}
+
+#[cfg(not(test))]
+fn apply_stream_offsets(
+    file: &mut File,
+    wal: &mut File,
+    pages: &BTreeMap<u64, u64>,
+    header_slot: u64,
+    header: &[u8; PAGE_SIZE],
+) -> Result<()> {
+    const MAX_RUN_PAGES: usize = 256;
+    let mut run_buf = Vec::with_capacity(MAX_RUN_PAGES.min(pages.len().max(1)) * PAGE_SIZE);
+    let mut run_start: Option<u64> = None;
+    let mut expected_next: u64 = 0;
+
+    let flush_run = |file: &mut File, start_id: Option<u64>, buf: &mut Vec<u8>| -> Result<()> {
+        if let Some(id) = start_id
+            && !buf.is_empty()
+        {
+            file.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
+            file.write_all(buf)?;
+            buf.clear();
+        }
+        Ok(())
+    };
+
+    for (&id, &wal_offset) in pages {
+        if run_start.is_some()
+            && (id != expected_next || run_buf.len() >= MAX_RUN_PAGES * PAGE_SIZE)
+        {
+            flush_run(file, run_start, &mut run_buf)?;
+            run_start = None;
+        }
+        if run_start.is_none() {
+            run_start = Some(id);
+        }
+        let off = run_buf.len();
+        run_buf.resize(off + PAGE_SIZE, 0);
+        let dst: &mut [u8; PAGE_SIZE] = (&mut run_buf[off..off + PAGE_SIZE])
+            .try_into()
+            .expect("page slice");
+        read_wal_page_at(wal, wal_offset, dst)?;
+        expected_next = id + 1;
+    }
+    flush_run(file, run_start, &mut run_buf)?;
+    write_committed_headers(file, header_slot, header)
+}
+
+fn validate_with_cipher(
+    file: &mut File,
+    batch: &Batch,
+    cipher: Option<&crate::crypto::PageCipher>,
+) -> Result<()> {
     let target = Header::decode(&batch.header)?;
+    if (target.features & crate::format::FEATURE_ENCRYPTED != 0) != cipher.is_some()
+        || cipher.is_some_and(|c| !c.verify_key_check(&target.key_check))
+    {
+        return Err(Error::Corrupt(
+            "WAL target encryption metadata mismatch".into(),
+        ));
+    }
     if target.uuid != batch.uuid
         || target.generation != batch.target_generation
         || target.page_count != batch.page_count
@@ -346,7 +603,7 @@ fn validate(file: &mut File, batch: &Batch) -> Result<()> {
         if *id < 2 || *id >= batch.page_count || !seen.insert(*id) {
             return Err(Error::Corrupt("WAL duplicate or out-of-range page".into()));
         }
-        Page::validate_image(*image, *id)?;
+        crate::format::validate_page_image(cipher, *image, *id)?;
     }
     if let Some(count) = base_count {
         // Bounded by the frame size before iterating, preventing hostile huge ranges.
@@ -370,11 +627,20 @@ fn apply(file: &mut File, batch: &Batch) -> Result<()> {
         file.write_all(&bytes[128..])?;
         point("after_page_write")?;
     }
+    write_committed_headers(file, batch.header_slot, &batch.header)
+}
+
+#[cfg(test)]
+fn write_committed_headers(
+    file: &mut File,
+    header_slot: u64,
+    header: &[u8; PAGE_SIZE],
+) -> Result<()> {
     point("after_data_write")?;
-    file.seek(SeekFrom::Start(batch.header_slot * PAGE_SIZE as u64))?;
-    file.write_all(&batch.header[..128])?;
+    file.seek(SeekFrom::Start(header_slot * PAGE_SIZE as u64))?;
+    file.write_all(&header[..128])?;
     point("mid_header_write")?;
-    file.write_all(&batch.header[128..])?;
+    file.write_all(&header[128..])?;
     point("after_header_write")?;
     // The already-synchronized redo frame protects both data pages and this
     // first header, including storage reordering them before this shared sync.
@@ -383,12 +649,30 @@ fn apply(file: &mut File, batch: &Batch) -> Result<()> {
     point("after_header_sync")?;
     // Keep two copies of the latest committed root/count before clearing redo.
     // The first copy is durable before the previous metadata is overwritten.
-    file.seek(SeekFrom::Start((1 - batch.header_slot) * PAGE_SIZE as u64))?;
-    file.write_all(&batch.header[..128])?;
+    file.seek(SeekFrom::Start((1 - header_slot) * PAGE_SIZE as u64))?;
+    file.write_all(&header[..128])?;
     point("mid_mirror_write")?;
-    file.write_all(&batch.header[128..])?;
+    file.write_all(&header[128..])?;
     file.sync_all()?;
     point("after_mirror_sync")?;
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn write_committed_headers(
+    file: &mut File,
+    header_slot: u64,
+    header: &[u8; PAGE_SIZE],
+) -> Result<()> {
+    point("after_data_write")?;
+    file.seek(SeekFrom::Start(header_slot * PAGE_SIZE as u64))?;
+    file.write_all(header)?;
+    file.sync_all()?;
+    // Keep two copies of the latest committed root/count before clearing redo.
+    // The first copy is durable before the previous metadata is overwritten.
+    file.seek(SeekFrom::Start((1 - header_slot) * PAGE_SIZE as u64))?;
+    file.write_all(header)?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -572,6 +856,7 @@ mod tests {
             catalog_root: 0,
             generation: 1,
             page_count: 2,
+            key_check: [0; 16],
         };
         let batch = Batch {
             uuid: header.uuid,
@@ -600,10 +885,11 @@ mod tests {
         let original = fs::read(&f.0).unwrap();
         let header = Header {
             uuid: db.info().uuid,
-            features: 32,
+            features: 1u64 << 63,
             catalog_root: 0,
             generation: 1,
             page_count: 2,
+            key_check: [0; 16],
         };
         let batch = Batch {
             uuid: header.uuid,
@@ -634,6 +920,7 @@ mod tests {
             catalog_root: 0,
             generation: 1,
             page_count: 2,
+            key_check: [0; 16],
         };
         let batch = Batch {
             uuid: header.uuid,
@@ -843,7 +1130,7 @@ mod tests {
                 "duplicate" => {
                     second.pages.push(second.pages[0]);
                 }
-                "unsupported" => header.features = 32,
+                "unsupported" => header.features = 1u64 << 63,
                 "downgrade" => header.features = 0,
                 _ => {}
             }

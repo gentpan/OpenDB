@@ -8,6 +8,28 @@ use crate::{
 };
 use opendb_planner::Projection;
 
+pub enum StreamBatch {
+    Columnar {
+        batch: std::sync::Arc<ColumnBatch>,
+        projection: Vec<usize>,
+        rows: Option<std::sync::Arc<[usize]>>,
+        offset: usize,
+        len: usize,
+    },
+    Rows(Vec<Vec<Value>>),
+}
+impl StreamBatch {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Columnar { len, .. } => *len,
+            Self::Rows(rows) => rows.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StreamOptions {
     /// For scans, bounds each returned batch; blocking plans retain QueryOptions limits.
@@ -41,6 +63,110 @@ impl Default for StreamOptions {
 /// # Ok(()) }
 /// ```
 pub struct QueryStream<'db> {
+    inner: StreamInner<'db>,
+}
+enum StreamInner<'db> {
+    Native(Box<NativeQueryStream<'db>>),
+    Relational {
+        _db: &'db mut Database,
+        columns: Vec<OutputColumn>,
+        access_path: AccessPath,
+        rows: std::vec::IntoIter<Vec<Value>>,
+        options: StreamOptions,
+        failed: bool,
+    },
+}
+impl QueryStream<'_> {
+    pub fn columns(&self) -> &[OutputColumn] {
+        match &self.inner {
+            StreamInner::Native(s) => s.columns(),
+            StreamInner::Relational { columns, .. } => columns,
+        }
+    }
+    pub fn access_path(&self) -> &AccessPath {
+        match &self.inner {
+            StreamInner::Native(s) => s.access_path(),
+            StreamInner::Relational { access_path, .. } => access_path,
+        }
+    }
+    pub fn next_batch(&mut self) -> Result<Option<Vec<Vec<Value>>>> {
+        match &mut self.inner {
+            StreamInner::Native(s) => s.next_batch(),
+            StreamInner::Relational {
+                rows,
+                options,
+                failed,
+                ..
+            } => {
+                if *failed {
+                    return Err(Error::Invalid("query stream previously failed".into()));
+                }
+                if rows.len() == 0 {
+                    return Ok(None);
+                }
+                if let Err(e) = options.cancellation.check() {
+                    *failed = true;
+                    *rows = Vec::new().into_iter();
+                    return Err(e);
+                }
+                let batch = rows
+                    .by_ref()
+                    .take(options.batch_rows.min(options.query.max_buffered_rows))
+                    .collect::<Vec<_>>();
+                Ok((!batch.is_empty()).then_some(batch))
+            }
+        }
+    }
+    pub fn next_stream_batch(&mut self) -> Result<Option<StreamBatch>> {
+        match &mut self.inner {
+            StreamInner::Native(s) => s.next_stream_batch(),
+            StreamInner::Relational { .. } => Ok(self.next_batch()?.map(StreamBatch::Rows)),
+        }
+    }
+}
+impl Database {
+    pub(crate) fn stream_relational<'db>(
+        &'db mut self,
+        sql: &str,
+        parameters: &[Value],
+        options: StreamOptions,
+    ) -> Result<QueryStream<'db>> {
+        if !(1..=2048).contains(&options.batch_rows) {
+            return Err(Error::Invalid("stream batch_rows 1..2048".into()));
+        }
+        let (statement, _) = opendb_sql::relational_syntax(sql)?;
+        if !matches!(statement.as_ref(), opendb_sql::ast::Statement::Query(_)) {
+            return Err(Error::Unsupported("streaming requires SELECT".into()));
+        }
+        let result = if let Some(spill) = options.spill.clone() {
+            self.execute_relational_with_spill(
+                sql,
+                parameters,
+                options.query,
+                spill,
+                options.cancellation.clone(),
+            )?
+        } else {
+            self.execute_relational_with_cancellation(
+                sql,
+                parameters,
+                options.query,
+                options.cancellation.clone(),
+            )?
+        };
+        Ok(QueryStream {
+            inner: StreamInner::Relational {
+                _db: self,
+                columns: result.columns,
+                access_path: result.access_path.expect("query access path"),
+                rows: result.rows.into_iter(),
+                options,
+                failed: false,
+            },
+        })
+    }
+}
+struct NativeQueryStream<'db> {
     db: &'db mut Database,
     plan: BoundQuery,
     options: StreamOptions,
@@ -50,17 +176,31 @@ enum State {
     Scan(Box<RowScan>),
     Blocking,
     Buffered(std::vec::IntoIter<Vec<Value>>),
+    ColumnarBuffered {
+        batch: std::sync::Arc<ColumnBatch>,
+        projection: Vec<usize>,
+        offset: usize,
+    },
     External,
     ExternalAggregate,
     Sorted(Box<crate::spill::SortedRows>),
     Done,
     Failed,
 }
+struct AnalyticsWaveState {
+    segments: query::CandidateSegments,
+    cursor: usize,
+    next_wave_len: usize,
+    ready: std::collections::VecDeque<query::LoadedSegmentBatch>,
+    out_mask: Vec<bool>,
+}
 #[derive(Default)]
 struct RowScan {
     source: Option<Source>,
+    wave: Option<AnalyticsWaveState>,
+    wave_checked: bool,
     batch: Option<std::sync::Arc<ColumnBatch>>,
-    selected: Vec<usize>,
+    selected: Option<std::sync::Arc<[usize]>>,
     position: usize,
     skipped: usize,
     emitted: usize,
@@ -110,14 +250,16 @@ impl Database {
             State::Blocking
         };
         Ok(QueryStream {
-            db: self,
-            plan,
-            options,
-            state,
+            inner: StreamInner::Native(Box::new(NativeQueryStream {
+                db: self,
+                plan,
+                options,
+                state,
+            })),
         })
     }
 }
-impl QueryStream<'_> {
+impl NativeQueryStream<'_> {
     pub fn columns(&self) -> &[OutputColumn] {
         &self.plan.columns
     }
@@ -127,6 +269,45 @@ impl QueryStream<'_> {
     /// Returns None only at end. On error, staged buffers are released and the cursor
     /// becomes failed; drop it before continuing to use the database.
     pub fn next_batch(&mut self) -> Result<Option<Vec<Vec<Value>>>> {
+        match self.next_stream_batch()? {
+            None => Ok(None),
+            Some(StreamBatch::Rows(rows)) => Ok(Some(rows)),
+            Some(StreamBatch::Columnar {
+                batch,
+                projection,
+                rows,
+                offset,
+                len,
+            }) => {
+                let mut out = Vec::with_capacity(len);
+                let columns = batch.columns();
+                match rows {
+                    Some(selected) => {
+                        for &row in &selected[offset..offset + len] {
+                            out.push(
+                                projection
+                                    .iter()
+                                    .map(|&col| columns[col].value(row))
+                                    .collect::<Result<Vec<_>>>()?,
+                            );
+                        }
+                    }
+                    None => {
+                        for row in offset..offset + len {
+                            out.push(
+                                projection
+                                    .iter()
+                                    .map(|&col| columns[col].value(row))
+                                    .collect::<Result<Vec<_>>>()?,
+                            );
+                        }
+                    }
+                }
+                Ok(Some(out))
+            }
+        }
+    }
+    pub fn next_stream_batch(&mut self) -> Result<Option<StreamBatch>> {
         let state = std::mem::replace(&mut self.state, State::Failed);
         if matches!(state, State::Done) {
             self.state = State::Done;
@@ -173,30 +354,176 @@ impl QueryStream<'_> {
                 } else {
                     State::Sorted(sorted)
                 };
-                Ok((!rows.is_empty()).then_some(rows))
+                Ok((!rows.is_empty()).then_some(StreamBatch::Rows(rows)))
             }
             State::Scan(mut scan) => {
-                let (rows, done) = self
+                let (batch, done) = self
                     .db
-                    .read(|view| scan.fill(view, &self.plan, &self.options, max_rows))?;
+                    .read(|view| scan.fill_columnar(view, &self.plan, &self.options, max_rows))?;
                 self.state = if done { State::Done } else { State::Scan(scan) };
-                Ok((!rows.is_empty()).then_some(rows))
+                Ok(batch)
             }
-            State::Blocking | State::Buffered(_) => {
-                let mut rows = match state {
-                    State::Buffered(rows) => rows,
-                    _ => self
-                        .db
-                        .read(|view| {
-                            query::execute(
-                                &self.plan,
-                                view,
-                                self.options.query,
-                                Some(&self.options.cancellation),
-                            )
-                        })?
-                        .into_iter(),
+            State::ColumnarBuffered {
+                batch,
+                projection,
+                offset,
+            } => {
+                let remaining = batch.row_count().saturating_sub(offset);
+                let take = remaining.min(max_rows);
+                if take == 0 {
+                    self.state = State::Done;
+                    return Ok(None);
+                }
+                let next_offset = offset + take;
+                let cols = batch.columns();
+                let per_row = std::mem::size_of::<Vec<Value>>().saturating_add(
+                    projection
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Value>()),
+                );
+                let upper_bound = take
+                    .saturating_mul(per_row)
+                    .saturating_add(batch.payload_bytes());
+                let out = if upper_bound <= self.options.query.memory_budget {
+                    self.state = if next_offset >= batch.row_count() {
+                        State::Done
+                    } else {
+                        State::ColumnarBuffered {
+                            batch: batch.clone(),
+                            projection: projection.clone(),
+                            offset: next_offset,
+                        }
+                    };
+                    StreamBatch::Columnar {
+                        batch,
+                        projection,
+                        rows: None,
+                        offset,
+                        len: take,
+                    }
+                } else {
+                    let mut rows = Vec::with_capacity(take);
+                    for row in offset..next_offset {
+                        self.options.cancellation.check()?;
+                        rows.push(
+                            projection
+                                .iter()
+                                .map(|&col| cols[col].value(row))
+                                .collect::<Result<Vec<_>>>()?,
+                        );
+                    }
+                    self.state = if next_offset >= batch.row_count() {
+                        State::Done
+                    } else {
+                        State::ColumnarBuffered {
+                            batch,
+                            projection,
+                            offset: next_offset,
+                        }
+                    };
+                    StreamBatch::Rows(rows)
                 };
+                Ok(Some(out))
+            }
+            State::Blocking => {
+                if matches!(self.plan.projection, Projection::Aggregate { .. }) {
+                    match self.db.read(|view| {
+                        query::execute_aggregate_columnar_or_rows(
+                            &self.plan,
+                            view,
+                            self.options.query,
+                            Some(&self.options.cancellation),
+                        )
+                    })? {
+                        query::AggregateStreamResult::Columnar { batch, projection } => {
+                            let total = batch.row_count();
+                            let take = total.min(max_rows);
+                            if take == 0 {
+                                self.state = State::Done;
+                                return Ok(None);
+                            }
+                            let batch_arc = std::sync::Arc::new(batch);
+                            let cols = batch_arc.columns();
+                            let per_row = std::mem::size_of::<Vec<Value>>().saturating_add(
+                                projection
+                                    .len()
+                                    .saturating_mul(std::mem::size_of::<Value>()),
+                            );
+                            let upper_bound = take
+                                .saturating_mul(per_row)
+                                .saturating_add(batch_arc.payload_bytes());
+                            let out = if upper_bound <= self.options.query.memory_budget {
+                                self.state = if take >= total {
+                                    State::Done
+                                } else {
+                                    State::ColumnarBuffered {
+                                        batch: batch_arc.clone(),
+                                        projection: projection.clone(),
+                                        offset: take,
+                                    }
+                                };
+                                StreamBatch::Columnar {
+                                    batch: batch_arc,
+                                    projection,
+                                    rows: None,
+                                    offset: 0,
+                                    len: take,
+                                }
+                            } else {
+                                let mut rows = Vec::with_capacity(take);
+                                for row in 0..take {
+                                    self.options.cancellation.check()?;
+                                    rows.push(
+                                        projection
+                                            .iter()
+                                            .map(|&col| cols[col].value(row))
+                                            .collect::<Result<Vec<_>>>()?,
+                                    );
+                                }
+                                self.state = if take >= total {
+                                    State::Done
+                                } else {
+                                    State::ColumnarBuffered {
+                                        batch: batch_arc,
+                                        projection,
+                                        offset: take,
+                                    }
+                                };
+                                StreamBatch::Rows(rows)
+                            };
+                            return Ok(Some(out));
+                        }
+                        query::AggregateStreamResult::Rows(raw_rows) => {
+                            let mut rows = raw_rows.into_iter();
+                            let mut batch = Vec::new();
+                            for _ in 0..max_rows {
+                                self.options.cancellation.check()?;
+                                match rows.next() {
+                                    Some(row) => batch.push(row),
+                                    None => break,
+                                }
+                            }
+                            self.options.cancellation.check()?;
+                            self.state = if rows.len() == 0 {
+                                State::Done
+                            } else {
+                                State::Buffered(rows)
+                            };
+                            return Ok((!batch.is_empty()).then_some(StreamBatch::Rows(batch)));
+                        }
+                    }
+                }
+                let mut rows = self
+                    .db
+                    .read(|view| {
+                        query::execute(
+                            &self.plan,
+                            view,
+                            self.options.query,
+                            Some(&self.options.cancellation),
+                        )
+                    })?
+                    .into_iter();
                 let mut batch = Vec::new();
                 for _ in 0..max_rows {
                     self.options.cancellation.check()?;
@@ -211,13 +538,378 @@ impl QueryStream<'_> {
                 } else {
                     State::Buffered(rows)
                 };
-                Ok((!batch.is_empty()).then_some(batch))
+                Ok((!batch.is_empty()).then_some(StreamBatch::Rows(batch)))
+            }
+            State::Buffered(mut rows) => {
+                let mut batch = Vec::new();
+                for _ in 0..max_rows {
+                    self.options.cancellation.check()?;
+                    match rows.next() {
+                        Some(row) => batch.push(row),
+                        None => break,
+                    }
+                }
+                self.options.cancellation.check()?;
+                self.state = if rows.len() == 0 {
+                    State::Done
+                } else {
+                    State::Buffered(rows)
+                };
+                Ok((!batch.is_empty()).then_some(StreamBatch::Rows(batch)))
             }
             State::Done | State::Failed => unreachable!("terminal states handled above"),
         }
     }
 }
 impl RowScan {
+    #[inline]
+    fn available(&self) -> usize {
+        match (&self.selected, &self.batch) {
+            (Some(selected), _) => selected.len(),
+            (None, Some(batch)) => batch.row_count(),
+            (None, None) => 0,
+        }
+    }
+    #[inline]
+    fn row_index(&self, pos: usize) -> usize {
+        match &self.selected {
+            Some(selected) => selected[pos],
+            None => pos,
+        }
+    }
+    fn apply_loaded_batch(
+        &mut self,
+        plan: &BoundQuery,
+        batch: std::sync::Arc<ColumnBatch>,
+        deleted: Option<std::sync::Arc<[u8]>>,
+        selection: query::BatchSelection,
+    ) -> Result<()> {
+        self.selected = match selection {
+            query::BatchSelection::Selected(sel) => Some(sel.into()),
+            query::BatchSelection::PredicateSatisfied => {
+                if deleted.is_none() {
+                    None
+                } else {
+                    Some(
+                        opendb_executor::filter_excluding(&batch, None, deleted.as_deref())?.into(),
+                    )
+                }
+            }
+            query::BatchSelection::Unfiltered => {
+                if plan.predicate.is_none() && deleted.is_none() {
+                    None
+                } else {
+                    Some(
+                        opendb_executor::filter_excluding(
+                            &batch,
+                            plan.predicate.as_ref(),
+                            deleted.as_deref(),
+                        )?
+                        .into(),
+                    )
+                }
+            }
+        };
+        self.batch = Some(batch);
+        Ok(())
+    }
+    fn load_next_source_batch(
+        &mut self,
+        view: &mut View<'_>,
+        plan: &BoundQuery,
+        token: Option<&CancellationToken>,
+    ) -> Result<bool> {
+        self.batch = None;
+        self.selected = None;
+        self.position = 0;
+        if !self.wave_checked {
+            self.wave_checked = true;
+            if plan.nonempty_text.is_empty()
+                && plan.limit.is_none_or(|l| l > 1024)
+                && let AccessPath::Analytics { root, revision } = plan.access_path
+            {
+                let segments =
+                    query::analytics_candidate_segments(plan, view, root, revision)?.filter_live();
+                if segments.len() >= 8 {
+                    let out_mask = query::required_output_columns(plan);
+                    let workers = std::thread::available_parallelism()
+                        .map_or(1, usize::from)
+                        .clamp(1, 16);
+                    self.wave = Some(AnalyticsWaveState {
+                        segments,
+                        cursor: 0,
+                        next_wave_len: (workers * 4).clamp(32, 64),
+                        ready: std::collections::VecDeque::new(),
+                        out_mask,
+                    });
+                } else {
+                    self.source = Some(Source::new_for_stream(plan, view)?);
+                }
+            } else {
+                self.source = Some(Source::new_for_stream(plan, view)?);
+            }
+        }
+        if let Some(wave) = &mut self.wave {
+            while wave.ready.is_empty() && wave.cursor < wave.segments.len() {
+                if let Some(t) = token {
+                    t.check()?;
+                }
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .clamp(1, 16);
+                let wave_len = wave.next_wave_len.min(wave.segments.len() - wave.cursor);
+                let wave_start = wave.cursor;
+                wave.cursor += wave_len;
+                let active_workers = workers.min(wave_len).max(1);
+                let mut wave_matched_rows = 0usize;
+
+                if view.changes.pages.is_empty()
+                    && let Some(mmap_store) = view.storage.committed_mmap_store()
+                {
+                    let (cached_batches, cached_dels) = query::snapshot_segment_cache_hits(
+                        view.columns,
+                        &plan.table,
+                        &wave.segments,
+                        wave_start,
+                        wave_len,
+                        &wave.out_mask,
+                        plan.predicate.as_ref(),
+                    );
+                    let shared_segs = wave.segments.clone();
+                    let shared_table = std::sync::Arc::new(plan.table.clone());
+                    let shared_mask: std::sync::Arc<[bool]> =
+                        std::sync::Arc::from(wave.out_mask.clone());
+                    let shared_pred = plan.predicate.clone().map(std::sync::Arc::new);
+                    let shared_batches = std::sync::Arc::new(cached_batches);
+                    let shared_dels = std::sync::Arc::new(cached_dels);
+                    let shared_token = token.cloned();
+                    let next_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    type WaveSlot =
+                        std::sync::Mutex<Option<Result<Option<query::LoadedSegmentBatch>>>>;
+                    let slots: std::sync::Arc<Vec<WaveSlot>> = std::sync::Arc::new(
+                        (0..wave_len).map(|_| std::sync::Mutex::new(None)).collect(),
+                    );
+
+                    let w_slots = slots.clone();
+                    let w_aborted = aborted.clone();
+                    let w_next = next_idx.clone();
+                    crate::pool::run_analytics_workers(active_workers, move |_| {
+                        let mut local_store = mmap_store.clone();
+                        let mut disable_stage2 = false;
+                        let mut late_checked = 0usize;
+                        let mut late_skipped = 0usize;
+                        let mut any_sparse = false;
+                        let pred_ref = shared_pred.as_deref();
+                        let tok_ref = shared_token.as_ref();
+                        loop {
+                            if w_aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(t) = tok_ref
+                                && let Err(err) = t.check()
+                            {
+                                w_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                                let idx = w_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if let Some(slot) = w_slots.get(idx) {
+                                    *slot.lock().expect("wave slot mutex") = Some(Err(err));
+                                }
+                                break;
+                            }
+                            let idx = w_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= wave_len {
+                                break;
+                            }
+                            let seg = shared_segs.seg(wave_start + idx);
+                            let res = query::load_analytics_segment_with_store(
+                                &mut local_store,
+                                None,
+                                shared_batches[idx].clone(),
+                                shared_dels[idx].clone(),
+                                &shared_table,
+                                seg,
+                                &shared_mask,
+                                pred_ref,
+                                &mut disable_stage2,
+                                &mut late_checked,
+                                &mut late_skipped,
+                                &mut any_sparse,
+                            );
+                            if res.is_err() {
+                                w_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            *w_slots[idx].lock().expect("wave slot mutex") = Some(res);
+                        }
+                    });
+                    for slot in slots.iter() {
+                        if let Some(res) = slot.lock().expect("wave slot mutex").take()
+                            && let Some(found) = res?
+                        {
+                            wave_matched_rows += match &found.2 {
+                                query::BatchSelection::Selected(sel) => sel.len(),
+                                _ => found.0.row_count(),
+                            };
+                            wave.ready.push_back(found);
+                        }
+                    }
+                } else {
+                    let storage = &*view.storage;
+                    let changes = &*view.changes;
+                    let col_cache = &*view.columns;
+                    let table = &plan.table;
+                    let out_mask = &wave.out_mask;
+                    let segs_ref = &wave.segments;
+                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                    let aborted = std::sync::atomic::AtomicBool::new(false);
+                    let slots: Vec<_> =
+                        (0..wave_len).map(|_| std::sync::Mutex::new(None)).collect();
+                    std::thread::scope(|s| {
+                        for _ in 0..active_workers {
+                            s.spawn(|| {
+                                let mut pages =
+                                    crate::transaction::lookup::LookupPages::new(storage, changes);
+                                let mut disable_stage2 = false;
+                                let mut late_checked = 0usize;
+                                let mut late_skipped = 0usize;
+                                loop {
+                                    if aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    if let Some(t) = token
+                                        && let Err(err) = t.check()
+                                    {
+                                        aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        let idx = next_idx
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if let Some(slot) = slots.get(idx) {
+                                            *slot.lock().expect("wave slot mutex") = Some(Err(err));
+                                        }
+                                        break;
+                                    }
+                                    let idx =
+                                        next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if idx >= wave_len {
+                                        break;
+                                    }
+                                    let seg = segs_ref.seg(wave_start + idx);
+                                    let res = query::load_analytics_segment_worker(
+                                        &mut pages,
+                                        col_cache,
+                                        table,
+                                        seg,
+                                        out_mask,
+                                        plan.predicate.as_ref(),
+                                        &mut disable_stage2,
+                                        &mut late_checked,
+                                        &mut late_skipped,
+                                    );
+                                    if res.is_err() {
+                                        aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    *slots[idx].lock().expect("wave slot mutex") = Some(res);
+                                }
+                            });
+                        }
+                    });
+                    for slot in slots {
+                        if let Some(res) = slot.into_inner().expect("wave slot mutex")
+                            && let Some(found) = res?
+                        {
+                            wave_matched_rows += match &found.2 {
+                                query::BatchSelection::Selected(sel) => sel.len(),
+                                _ => found.0.row_count(),
+                            };
+                            wave.ready.push_back(found);
+                        }
+                    }
+                }
+                wave.next_wave_len = if plan.predicate.is_some() && wave_matched_rows <= 1024 {
+                    (wave_len * 2).clamp(32, 128)
+                } else {
+                    64
+                };
+            }
+            if let Some((batch, deleted, selection)) = wave.ready.pop_front() {
+                self.apply_loaded_batch(plan, batch, deleted, selection)?;
+                return Ok(true);
+            }
+            self.wave = None;
+            self.source = Source::heap_tail_source(plan);
+        }
+        let Some(source) = &mut self.source else {
+            return Ok(false);
+        };
+        let Some((batch, deleted, selection)) =
+            source.next_batch_with_selection(view, &plan.table)?
+        else {
+            return Ok(false);
+        };
+        self.apply_loaded_batch(plan, batch, deleted, selection)?;
+        Ok(true)
+    }
+    fn fill_columnar(
+        &mut self,
+        view: &mut View<'_>,
+        plan: &BoundQuery,
+        options: &StreamOptions,
+        max_rows: usize,
+    ) -> Result<(Option<StreamBatch>, bool)> {
+        let Projection::Rows(columns) = &plan.projection else {
+            unreachable!("row stream bound at creation")
+        };
+        options.cancellation.check()?;
+        loop {
+            if plan.limit.is_some_and(|limit| self.emitted >= limit) {
+                return Ok((None, true));
+            }
+            let avail = self.available();
+            if self.position >= avail {
+                options.cancellation.check()?;
+                if !self.load_next_source_batch(view, plan, Some(&options.cancellation))? {
+                    return Ok((None, true));
+                }
+                continue;
+            }
+            if self.skipped < plan.offset {
+                let skip = (plan.offset - self.skipped).min(avail - self.position);
+                self.skipped += skip;
+                self.position += skip;
+                continue;
+            }
+            let remaining_limit = plan
+                .limit
+                .map_or(usize::MAX, |limit| limit.saturating_sub(self.emitted));
+            let take = (avail - self.position).min(max_rows).min(remaining_limit);
+            if take == 0 {
+                return Ok((None, true));
+            }
+            let batch = self.batch.as_ref().expect("selection owns a batch");
+            let per_row = std::mem::size_of::<Vec<Value>>()
+                .saturating_add(columns.len().saturating_mul(std::mem::size_of::<Value>()));
+            let upper_bound = take
+                .saturating_mul(per_row)
+                .saturating_add(batch.payload_bytes());
+            if upper_bound <= options.query.memory_budget {
+                let start = self.position;
+                self.position += take;
+                self.emitted += take;
+                let done = plan.limit.is_some_and(|limit| self.emitted >= limit);
+                options.cancellation.check()?;
+                return Ok((
+                    Some(StreamBatch::Columnar {
+                        batch: batch.clone(),
+                        projection: columns.clone(),
+                        rows: self.selected.clone(),
+                        offset: start,
+                        len: take,
+                    }),
+                    done,
+                ));
+            }
+            let (rows, done) = self.fill(view, plan, options, max_rows)?;
+            return Ok(((!rows.is_empty()).then_some(StreamBatch::Rows(rows)), done));
+        }
+    }
     fn fill(
         &mut self,
         view: &mut View<'_>,
@@ -228,9 +920,6 @@ impl RowScan {
         let Projection::Rows(columns) = &plan.projection else {
             unreachable!("row stream bound at creation")
         };
-        if self.source.is_none() {
-            self.source = Some(Source::new(plan, view)?);
-        }
         let mut output = Vec::new();
         let mut bytes = 0usize;
         while output.len() < max_rows {
@@ -238,20 +927,11 @@ impl RowScan {
             if plan.limit.is_some_and(|limit| self.emitted >= limit) {
                 return Ok((output, true));
             }
-            if self.position >= self.selected.len() {
-                self.batch = None;
-                self.selected.clear();
-                self.position = 0;
-                let Some(batch) = self
-                    .source
-                    .as_mut()
-                    .expect("source initialized")
-                    .next_batch(view, &plan.table)?
-                else {
+            let avail = self.available();
+            if self.position >= avail {
+                if !self.load_next_source_batch(view, plan, Some(&options.cancellation))? {
                     return Ok((output, true));
-                };
-                self.selected = opendb_executor::filter(&batch, plan.predicate.as_ref())?;
-                self.batch = Some(batch);
+                }
                 continue;
             }
             if self.skipped < plan.offset {
@@ -259,7 +939,7 @@ impl RowScan {
                 self.position += 1;
                 continue;
             }
-            let row = self.selected[self.position];
+            let row = self.row_index(self.position);
             let batch = self.batch.as_ref().expect("selection owns a batch");
             let values = columns
                 .iter()

@@ -12,17 +12,17 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 FILES = (
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "README.md", "LICENSE",
-    "CHANGELOG.md", "RELEASING.md", "THIRD_PARTY_NOTICES.md", ".gitignore",
+    "CHANGELOG.md", "RELEASING.md", "THIRD_PARTY_NOTICES.md", ".gitignore", ".cargo/config.toml",
 )
-DIRECTORIES = ("crates", "bindings", "examples", "tests", "vendor", "tools", ".github/workflows", "benchmarks/runners")
+DIRECTORIES = ("crates", "bindings", "examples", "tests", "vendor", "tools", "packaging", ".github/workflows", "benchmarks/runners", "docs/assets")
 DOCS = (
-    "api-spec", "append-fusion-design", "architecture", "backup", "c-abi",
+    "api-spec", "append-fusion-design", "architecture", "backup", "benchmarks-20261206", "c-abi",
     "column-format", "executor", "external-aggregation", "external-sort",
-    "hybrid-snapshots", "query-planning", "sql-spec", "storage-format", "streaming", "transactions",
+    "hybrid-snapshots", "migration-and-operations", "query-planning", "sql-spec", "storage-format", "streaming", "transactions",
 )
 SOURCE_SUFFIXES = {
-    ".c", ".cjs", ".h", ".json", ".lock", ".md", ".py", ".rs", ".toml",
-    ".ts", ".txt", ".upstream", ".yaml", ".yml",
+    ".c", ".cjs", ".go", ".h", ".json", ".lock", ".md", ".mod", ".pc", ".png", ".py",
+    ".rb", ".rs", ".toml", ".ts", ".txt", ".upstream", ".yaml", ".yml",
 }
 LICENSE_NAMES = {"LICENSE", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"}
 SKIP_DIRS = {"target", "dist", "node_modules", "__pycache__", ".git"}
@@ -47,7 +47,7 @@ def source_files():
             directories[:] = [name for name in directories if name not in SKIP_DIRS and not name.startswith(".")]
             for name in names:
                 path = Path(folder) / name
-                if name.startswith("."):
+                if name.startswith(".") and name != ".cargo-checksum.json":
                     continue
                 if path.name == "Cargo.lock" and "vendor" in path.relative_to(ROOT).parts:
                     continue

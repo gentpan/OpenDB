@@ -11,3 +11,20 @@
 
 /dist/
 /benchmarks/results/
+/benchmarks/baselines/
+.DS_Store
+
+# Internal development notes, reference logs & local benchmark history
+/AGENTS.md
+/benchmarks/BENCHMARK_HISTORY.md
+/benchmarks/README.md
+/docs/plost-integration.md
+/docs/pulseten-review-20261112.md
+/docs/combined-performance-plan.md
+/docs/hybrid-optimization-plan.md
+/docs/roadmap.md
+/docs/validation.md
+/docs/verification/
+/tests/compatibility/plost_schema.py
+
+

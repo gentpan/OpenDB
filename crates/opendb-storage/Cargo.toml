@@ -9,5 +9,6 @@ license.workspace = true
 opendb-common.workspace = true
 opendb-wal.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"

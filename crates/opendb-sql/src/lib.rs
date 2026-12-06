@@ -3,13 +3,66 @@ use opendb_catalog::{Column, Schema};
 use opendb_common::{DataType, Error, Result, Value};
 use opendb_executor::Compare;
 use opendb_planner::{AggregateExpr, Filter, Operand, OrderItem, OutputRef, Query, SelectItem};
+pub use sqlparser::ast;
 use sqlparser::{
-    ast::{self as ast, helpers::stmt_create_table::CreateTableBuilder},
-    dialect::GenericDialect,
+    ast::helpers::stmt_create_table::CreateTableBuilder,
+    dialect::{Dialect, DuckDbDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect},
     keywords::Keyword,
     parser::Parser,
     tokenizer::{Token, Tokenizer},
 };
+
+/// SQL dialect selector for AST parsing in importers, exporters, and compatibility translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlDialect {
+    Sqlite,
+    Mysql,
+    Postgres,
+    Duckdb,
+}
+
+/// Parses SQL under a specific dialect for migration DDL/DML ingestion and schema inspection.
+pub fn parse_dialect_statements(dialect: SqlDialect, sql: &str) -> Result<Vec<ast::Statement>> {
+    if sql.len() > 16 * 1024 * 1024 {
+        return Err(Error::Invalid(
+            "SQL dialect statement input too large".into(),
+        ));
+    }
+    let d: &dyn Dialect = match dialect {
+        SqlDialect::Sqlite => &SQLiteDialect {},
+        SqlDialect::Mysql => &MySqlDialect {},
+        SqlDialect::Postgres => &PostgreSqlDialect {},
+        SqlDialect::Duckdb => &DuckDbDialect,
+    };
+    let tokens = Tokenizer::new(d, sql)
+        .tokenize()
+        .map_err(|e| Error::Invalid(format!("SQL tokenization: {e}")))?;
+    Parser::new(d)
+        .with_recursion_limit(64)
+        .with_tokens(tokens)
+        .parse_statements()
+        .map_err(|e| Error::Invalid(format!("SQL parse: {e}")))
+}
+
+/// Parses a single SQL statement under a specific dialect.
+pub fn parse_dialect_statement(dialect: SqlDialect, sql: &str) -> Result<ast::Statement> {
+    let mut stmts = parse_dialect_statements(dialect, sql)?;
+    if stmts.len() != 1 {
+        return Err(Error::Invalid(format!(
+            "expected exactly one SQL statement, found {}",
+            stmts.len()
+        )));
+    }
+    Ok(stmts.swap_remove(0))
+}
+
+/// Bounded syntax for the native relational executor. Parameter slots are
+/// numbered as tokens, before AST traversal, preserving lexical binding order
+/// through nested SELECTs, CTEs and projection expressions.
+pub fn relational_syntax(sql: &str) -> Result<(Box<ast::Statement>, usize)> {
+    let parsed = parse_ast_inner(sql, true)?;
+    Ok((parsed.statement, parsed.parameters))
+}
 
 #[derive(Debug)]
 pub enum Command {
@@ -36,6 +89,9 @@ pub enum Command {
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
 }
 fn unsupported<T>(what: &str) -> Result<T> {
     Err(Error::Unsupported(format!("SQL {what}")))
@@ -56,6 +112,9 @@ fn name(object: &ast::ObjectName) -> Result<String> {
 fn column(expr: &ast::Expr) -> Result<String> {
     match expr {
         ast::Expr::Identifier(id) => Ok(ident(id)),
+        ast::Expr::CompoundIdentifier(ids) if ids.len() == 2 => {
+            Ok(format!("\0{}\0{}", ident(&ids[0]), ident(&ids[1])))
+        }
         ast::Expr::Nested(expr) => column(expr),
         _ => unsupported("column expression (expected a simple column name)"),
     }
@@ -77,7 +136,14 @@ fn table(t: &ast::TableWithJoins) -> Result<String> {
             sample: None,
             index_directives,
             inheritance: None,
-        } if with_hints.is_empty() && partitions.is_empty() && index_directives.is_empty() => {
+        } if with_hints.is_empty()
+            && partitions.is_empty()
+            && index_directives.is_empty()
+            && !matches!(
+                object.0.as_slice(),
+                [ast::ObjectNamePart::Identifier(id)] if id.quote_style == Some('\'')
+            ) =>
+        {
             name(object)
         }
         _ => unsupported("table source or table alias"),
@@ -97,7 +163,7 @@ fn query_options(q: &ast::Query) -> Result<()> {
     Ok(())
 }
 
-/// Exactly one statement, up to 64 KiB / 1024 significant tokens / 128 operators
+/// Exactly one statement, up to 64 KiB / 4096 significant tokens / 512 operators
 /// and keywords / 24 delimiter levels. The parser itself also has a recursion limit.
 /// Parameters are positional `?` only, with an exact argument count.
 pub fn parse(sql: &str, parameters: &[Value]) -> Result<Command> {
@@ -110,6 +176,7 @@ struct InsertTemplate {
     columns: Vec<String>,
     rows: Vec<Vec<Operand>>,
     parameter_width: Option<usize>,
+    any_row_parameter_width: Option<usize>,
 }
 impl InsertTemplate {
     fn bind(&self, parameters: &[Value]) -> Result<Command> {
@@ -162,6 +229,12 @@ pub struct PreparedSql {
     insert_template: Option<InsertTemplate>,
 }
 impl PreparedSql {
+    pub fn parameter_insert_meta(&self) -> Option<(&str, usize, usize)> {
+        let insert = self.insert_template.as_ref()?;
+        insert
+            .any_row_parameter_width
+            .map(|row_width| (insert.table.as_str(), row_width, self.parameters))
+    }
     pub fn parameter_insert<'a>(
         &'a self,
         parameters: &'a [Value],
@@ -285,21 +358,23 @@ pub fn prepare(sql: &str) -> Result<PreparedSql> {
         if translator.next != prepared.parameters {
             return Err(Error::Invalid("unused SQL parameter".into()));
         }
-        let parameter_width =
+        let any_row_parameter_width =
             rows.first().map(Vec::len).filter(|width| {
                 *width > 0
                     && columns.is_empty()
-                    && rows.len() >= 2
+                    && !rows.is_empty()
                     && rows.iter().all(|row| row.len() == *width)
                     && rows.iter().flatten().enumerate().all(
                         |(i, operand)| matches!(operand, Operand::Parameter(index) if *index == i),
                     )
             });
+        let parameter_width = any_row_parameter_width.filter(|_| rows.len() >= 2);
         prepared.insert_template = Some(InsertTemplate {
             table,
             columns,
             rows,
             parameter_width,
+            any_row_parameter_width,
         });
     }
     if let ast::Statement::Query(query) = prepared.statement.as_ref() {
@@ -317,18 +392,14 @@ pub fn prepare(sql: &str) -> Result<PreparedSql> {
     Ok(prepared)
 }
 fn parse_ast(sql: &str) -> Result<PreparedSql> {
-    if sql.len() > 65_536 {
-        return Err(Error::Invalid("SQL input limit".into()));
-    }
-    let dialect = GenericDialect {};
-    let tokens = Tokenizer::new(&dialect, sql)
-        .tokenize()
-        .map_err(|e| Error::Invalid(format!("SQL tokenization: {e}")))?;
-    let mut count = 0;
-    let mut complexity = 0;
+    parse_ast_inner(sql, false)
+}
+fn validate_and_number_tokens(tokens: &mut [Token], numbered: bool) -> Result<usize> {
+    let mut count = 0usize;
+    let mut complexity = 0usize;
     let mut depth = 0usize;
-    let mut parameters = 0;
-    for token in &tokens {
+    let mut parameters = 0usize;
+    for token in tokens {
         if matches!(token, Token::Whitespace(_)) {
             continue;
         }
@@ -340,6 +411,9 @@ fn parse_ast(sql: &str) -> Result<PreparedSql> {
             parameters += 1;
             if parameters > 256 {
                 return Err(Error::Invalid("SQL parameter limit".into()));
+            }
+            if numbered {
+                *v = format!(":opendb_parameter_{}", parameters - 1);
             }
         }
         match token {
@@ -358,22 +432,231 @@ fn parse_ast(sql: &str) -> Result<PreparedSql> {
             Token::Word(w) if w.keyword == Keyword::NoKeyword => {}
             _ => complexity += 1,
         }
-        if count > 1024 || complexity > 128 {
+        if count > 4096 || complexity > 512 {
             return Err(Error::Invalid("SQL token/complexity limit".into()));
         }
     }
-    let mut statements = Parser::new(&dialect)
+    Ok(parameters)
+}
+
+fn normalize_copy_tokens(tokens: &mut [Token]) {
+    let mut non_ws = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !matches!(t, Token::Whitespace(_)))
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    let Some(&first) = non_ws.first() else {
+        return;
+    };
+    if !matches!(&tokens[first], Token::Word(w) if w.value.eq_ignore_ascii_case("copy")) {
+        return;
+    }
+    // Locate top-level FROM / TO outside query parens, then locate the trailing option `(...)`.
+    let mut depth = 0usize;
+    let mut dir_pos = None;
+    for (pos_idx, &tok_idx) in non_ws.iter().enumerate() {
+        match &tokens[tok_idx] {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(w)
+                if depth == 0
+                    && (w.value.eq_ignore_ascii_case("from")
+                        || w.value.eq_ignore_ascii_case("to")) =>
+            {
+                dir_pos = Some(pos_idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(dp) = dir_pos else {
+        return;
+    };
+    let Some(open_paren_pos) = non_ws[dp + 1..]
+        .iter()
+        .position(|&ti| matches!(tokens[ti], Token::LParen))
+        .map(|off| dp + 1 + off)
+    else {
+        return;
+    };
+    let _ = &mut non_ws;
+    let mut k = open_paren_pos + 1;
+    while k < non_ws.len() {
+        let ti = non_ws[k];
+        if matches!(tokens[ti], Token::RParen) {
+            break;
+        }
+        if let Token::Word(w) = &tokens[ti] {
+            if w.value.eq_ignore_ascii_case("compression") {
+                if let Token::Word(mw) = &mut tokens[ti] {
+                    mw.value = "ENCODING".into();
+                    mw.keyword = Keyword::ENCODING;
+                }
+                if let Some(&ni) = non_ws.get(k + 1)
+                    && let Token::Word(vw) = &tokens[ni]
+                {
+                    let s = vw.value.clone();
+                    tokens[ni] = Token::SingleQuotedString(s);
+                }
+            } else if w.value.eq_ignore_ascii_case("format")
+                && let Some(&ni) = non_ws.get(k + 1)
+                && let Token::SingleQuotedString(s) = &tokens[ni]
+            {
+                let mut w = sqlparser::tokenizer::Word {
+                    value: s.clone(),
+                    quote_style: None,
+                    keyword: Keyword::NoKeyword,
+                };
+                if w.value.eq_ignore_ascii_case("csv") {
+                    w.keyword = Keyword::CSV;
+                } else if w.value.eq_ignore_ascii_case("json") {
+                    w.keyword = Keyword::JSON;
+                }
+                tokens[ni] = Token::Word(w);
+            }
+        }
+        k += 1;
+    }
+}
+
+fn has_unquoted_clause_all(tokens: &[Token]) -> bool {
+    let non_ws: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    non_ws.windows(3).any(|w| {
+        matches!(
+            (w[0], w[1], w[2]),
+            (Token::Word(a), Token::Word(b), Token::Word(c))
+                if a.quote_style.is_none()
+                    && b.quote_style.is_none()
+                    && c.quote_style.is_none()
+                    && (a.value.eq_ignore_ascii_case("ORDER")
+                        || a.value.eq_ignore_ascii_case("GROUP"))
+                    && b.value.eq_ignore_ascii_case("BY")
+                    && c.value.eq_ignore_ascii_case("ALL")
+        )
+    })
+}
+
+fn has_unquoted_keyword(tokens: &[Token], kw: &str) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            t,
+            Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw)
+        )
+    })
+}
+
+fn has_mysql_insert_syntax(tokens: &[Token]) -> bool {
+    let non_ws: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    non_ws.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            (Token::Word(a), Token::Word(b))
+                if a.quote_style.is_none()
+                    && b.quote_style.is_none()
+                    && ((a.value.eq_ignore_ascii_case("INSERT")
+                        && b.value.eq_ignore_ascii_case("IGNORE"))
+                        || (a.value.eq_ignore_ascii_case("DUPLICATE")
+                            && b.value.eq_ignore_ascii_case("KEY")))
+        )
+    })
+}
+
+fn parse_with_dialect(
+    dialect: &dyn sqlparser::dialect::Dialect,
+    tokens: Vec<Token>,
+) -> std::result::Result<Vec<ast::Statement>, sqlparser::parser::ParserError> {
+    Parser::new(dialect)
         .with_recursion_limit(32)
         .with_tokens(tokens)
         .parse_statements()
-        .map_err(|e| Error::Invalid(format!("SQL parse: {e}")))?;
+}
+
+fn parse_ast_inner(sql: &str, numbered: bool) -> Result<PreparedSql> {
+    if sql.len() > 65_536 {
+        return Err(Error::Invalid("SQL input limit".into()));
+    }
+    let sqlite = SQLiteDialect {};
+    let duckdb = sqlparser::dialect::DuckDbDialect;
+    let postgres = sqlparser::dialect::PostgreSqlDialect {};
+    let mysql = sqlparser::dialect::MySqlDialect {};
+
+    let mut tokens = match Tokenizer::new(&sqlite, sql).tokenize() {
+        Ok(tokens) => tokens,
+        Err(sqlite_err) => match Tokenizer::new(&duckdb, sql).tokenize() {
+            Ok(tokens) => tokens,
+            Err(_) => Tokenizer::new(&mysql, sql)
+                .tokenize()
+                .map_err(|_| Error::Invalid(format!("SQL tokenization: {sqlite_err}")))?,
+        },
+    };
+    let parameters = validate_and_number_tokens(&mut tokens, numbered)?;
+    normalize_copy_tokens(&mut tokens);
+
+    let has_materialized = tokens
+        .iter()
+        .any(|t| matches!(t, Token::Word(w) if w.keyword == Keyword::MATERIALIZED));
+    let has_by_all = has_unquoted_clause_all(&tokens);
+    let has_assignment = tokens.iter().any(|t| matches!(t, Token::Assignment));
+    let has_exclude = has_unquoted_keyword(&tokens, "EXCLUDE");
+    let has_mysql_dml = has_mysql_insert_syntax(&tokens);
+
+    let statements = if has_materialized && !has_assignment {
+        match parse_with_dialect(&postgres, tokens.clone()) {
+            Ok(s) => s,
+            Err(_) => parse_with_dialect(&duckdb, tokens)
+                .map_err(|e| Error::Invalid(format!("SQL parse: {e}")))?,
+        }
+    } else if has_mysql_dml {
+        match parse_with_dialect(&mysql, tokens.clone()) {
+            Ok(s) => s,
+            Err(my_err) => match parse_with_dialect(&sqlite, tokens.clone()) {
+                Ok(s) => s,
+                Err(_) => match parse_with_dialect(&duckdb, tokens.clone()) {
+                    Ok(s) => s,
+                    Err(_) => parse_with_dialect(&postgres, tokens)
+                        .map_err(|_| Error::Invalid(format!("SQL parse: {my_err}")))?,
+                },
+            },
+        }
+    } else if has_by_all || has_assignment || has_exclude {
+        match parse_with_dialect(&duckdb, tokens.clone()) {
+            Ok(s) => s,
+            Err(duck_err) => match parse_with_dialect(&sqlite, tokens.clone()) {
+                Ok(s) => s,
+                Err(_) => match parse_with_dialect(&postgres, tokens.clone()) {
+                    Ok(s) => s,
+                    Err(_) => parse_with_dialect(&mysql, tokens)
+                        .map_err(|_| Error::Invalid(format!("SQL parse: {duck_err}")))?,
+                },
+            },
+        }
+    } else {
+        match parse_with_dialect(&sqlite, tokens.clone()) {
+            Ok(s) => s,
+            Err(sqlite_err) => match parse_with_dialect(&duckdb, tokens.clone()) {
+                Ok(s) => s,
+                Err(_) => match parse_with_dialect(&postgres, tokens.clone()) {
+                    Ok(s) => s,
+                    Err(_) => parse_with_dialect(&mysql, tokens)
+                        .map_err(|_| Error::Invalid(format!("SQL parse: {sqlite_err}")))?,
+                },
+            },
+        }
+    };
     if statements.len() != 1 {
         return Err(Error::Invalid(
             "execute requires exactly one SQL statement".into(),
         ));
     }
     Ok(PreparedSql {
-        statement: Box::new(statements.pop().expect("one statement")),
+        statement: Box::new(statements.into_iter().next().expect("one statement")),
         parameters,
         query_template: None,
         insert_template: None,
@@ -474,6 +757,75 @@ impl Translator<'_> {
                 column: column(e)?,
                 negated: true,
             },
+            E::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let name = column(expr)?;
+                let filter = Filter::And(
+                    Box::new(Filter::Compare {
+                        column: name.clone(),
+                        op: Compare::GtEq,
+                        value: self.operand(low)?,
+                    }),
+                    Box::new(Filter::Compare {
+                        column: name,
+                        op: Compare::LtEq,
+                        value: self.operand(high)?,
+                    }),
+                );
+                if *negated {
+                    Filter::Not(Box::new(filter))
+                } else {
+                    filter
+                }
+            }
+            E::In {
+                expr,
+                target,
+                negated,
+                global: false,
+            } => {
+                let ast::InTarget::List(list) = target else {
+                    return unsupported("IN subquery or collection");
+                };
+                if list.is_empty() {
+                    return unsupported("empty IN list");
+                }
+                let name = column(expr)?;
+                let mut filters = list
+                    .iter()
+                    .map(|value| {
+                        Ok(Filter::Compare {
+                            column: name.clone(),
+                            op: Compare::Eq,
+                            value: self.operand(value)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                // Balance the OR tree so a bounded IN list does not consume one
+                // predicate recursion level per member. NULLs retain SQL UNKNOWN.
+                while filters.len() > 1 {
+                    let mut next = Vec::with_capacity(filters.len().div_ceil(2));
+                    let mut iter = filters.into_iter();
+                    while let Some(left) = iter.next() {
+                        next.push(if let Some(right) = iter.next() {
+                            Filter::Or(Box::new(left), Box::new(right))
+                        } else {
+                            left
+                        });
+                    }
+                    filters = next;
+                }
+                let filter = filters.pop().expect("nonempty IN list");
+                if *negated {
+                    Filter::Not(Box::new(filter))
+                } else {
+                    filter
+                }
+            }
             E::BinaryOp {
                 left,
                 op: B::And,
@@ -641,6 +993,12 @@ impl Translator<'_> {
                 chain: false,
                 savepoint: None,
             } => Ok(Command::Rollback),
+            ast::Statement::Savepoint { name } => Ok(Command::Savepoint(ident(name))),
+            ast::Statement::ReleaseSavepoint { name } => Ok(Command::ReleaseSavepoint(ident(name))),
+            ast::Statement::Rollback {
+                chain: false,
+                savepoint: Some(name),
+            } => Ok(Command::RollbackToSavepoint(ident(name))),
             _ => unsupported("statement"),
         }
     }
@@ -694,7 +1052,26 @@ impl Translator<'_> {
         if !modifiers.is_empty() {
             return unsupported("GROUP BY modifier");
         }
-        query.group_by = keys.iter().map(column).collect::<Result<_>>()?;
+        query.group_by = keys
+            .iter()
+            .map(|e| {
+                if let ast::Expr::Value(v) = e
+                    && let ast::Value::Number(n, false) = &v.value
+                {
+                    let i = n
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| i.checked_sub(1))
+                        .ok_or_else(|| Error::Invalid("GROUP BY position".into()))?;
+                    return match query.select.get(i) {
+                        Some(SelectItem::Column { name, .. }) => Ok(name.clone()),
+                        Some(_) => unsupported("GROUP BY projection expression"),
+                        None => Err(Error::Invalid("GROUP BY position out of range".into())),
+                    };
+                }
+                column(e)
+            })
+            .collect::<Result<_>>()?;
         if let Some(order) = &q.order_by {
             if order.interpolate.is_some() {
                 return unsupported("ORDER BY INTERPOLATE");
@@ -719,7 +1096,21 @@ impl Translator<'_> {
                             .ok_or_else(|| Error::Invalid("ORDER BY position".into()))?,
                     )
                 } else {
-                    OutputRef::Name(column(&item.expr)?)
+                    {
+                        let name = column(&item.expr)?;
+                        let projected = query.select.iter().any(|s| match s {
+                            SelectItem::All => true,
+                            SelectItem::Column { name: n, alias } => {
+                                alias.as_ref().unwrap_or(n) == &name
+                            }
+                            SelectItem::Aggregate { alias: Some(a), .. } => a == &name,
+                            _ => false,
+                        });
+                        if !projected {
+                            return unsupported("ORDER BY source expression");
+                        }
+                        OutputRef::Name(name)
+                    }
                 };
                 query.order_by.push(OrderItem {
                     output,
@@ -802,9 +1193,26 @@ fn projection(e: &ast::Expr, alias: Option<String>) -> Result<SelectItem> {
     let expression = match (name(&f.name)?.as_str(), arg, distinct) {
         ("count", ast::FunctionArgExpr::Wildcard, false) => AggregateExpr::CountStar,
         ("count", ast::FunctionArgExpr::Expr(e), false) => AggregateExpr::Count(column(e)?),
-        ("count", ast::FunctionArgExpr::Expr(e), true) => AggregateExpr::CountDistinct(column(e)?),
+        ("count", ast::FunctionArgExpr::Expr(e), true) => {
+            if let Ok(c) = column(e) {
+                AggregateExpr::CountDistinct(c)
+            } else {
+                let (a, b) = nonempty_text(e)?;
+                AggregateExpr::CountDistinctNonemptyText {
+                    primary: a,
+                    fallback: b,
+                }
+            }
+        }
         ("sum", ast::FunctionArgExpr::Expr(e), false) => AggregateExpr::SumInteger(column(e)?),
-        _ => return unsupported("aggregate (COUNT, COUNT DISTINCT, integer SUM only)"),
+        ("min", ast::FunctionArgExpr::Expr(e), false) => AggregateExpr::Min(column(e)?),
+        ("max", ast::FunctionArgExpr::Expr(e), false) => AggregateExpr::Max(column(e)?),
+        ("avg", ast::FunctionArgExpr::Expr(e), false) => AggregateExpr::Average(column(e)?),
+        _ => {
+            return unsupported(
+                "aggregate (COUNT, COUNT DISTINCT, integer SUM, MIN, MAX, numeric AVG only)",
+            );
+        }
     };
     Ok(SelectItem::Aggregate { expression, alias })
 }
@@ -832,16 +1240,36 @@ fn create(c: &ast::CreateTable) -> Result<Command> {
     let mut pk = None;
     for c in &c.columns {
         let data_type = match c.data_type {
-            ast::DataType::Int(None)
+            ast::DataType::TinyInt(None)
+            | ast::DataType::SmallInt(None)
+            | ast::DataType::Int2(None)
+            | ast::DataType::Int(None)
+            | ast::DataType::Int4(None)
             | ast::DataType::Integer(None)
+            | ast::DataType::Int8(None)
             | ast::DataType::BigInt(None) => DataType::Integer,
             ast::DataType::Bool | ast::DataType::Boolean => DataType::Boolean,
             ast::DataType::Real
             | ast::DataType::DoublePrecision
             | ast::DataType::Double(ast::ExactNumberInfo::None)
-            | ast::DataType::Float(ast::ExactNumberInfo::None) => DataType::Float,
-            ast::DataType::Text | ast::DataType::Varchar(None) => DataType::Text,
-            ast::DataType::Blob(None) => DataType::Blob,
+            | ast::DataType::Float(ast::ExactNumberInfo::None)
+            | ast::DataType::Float4
+            | ast::DataType::Float8
+            | ast::DataType::Numeric(ast::ExactNumberInfo::None)
+            | ast::DataType::Decimal(ast::ExactNumberInfo::None) => DataType::Float,
+            ast::DataType::Text
+            | ast::DataType::String(None)
+            | ast::DataType::Varchar(None)
+            | ast::DataType::CharVarying(None)
+            | ast::DataType::CharacterVarying(None)
+            | ast::DataType::Char(None)
+            | ast::DataType::Character(None)
+            | ast::DataType::Date
+            | ast::DataType::Datetime(None)
+            | ast::DataType::Timestamp(None, _) => DataType::Text,
+            ast::DataType::Blob(None) | ast::DataType::Bytea | ast::DataType::Varbinary(None) => {
+                DataType::Blob
+            }
             _ => return unsupported("column type or size/precision constraint"),
         };
         let mut nullable = true;
@@ -1101,4 +1529,118 @@ mod parameter_insert_tests {
             assert!(fallback.bind(&args).is_ok());
         }
     }
+}
+
+#[cfg(test)]
+mod named_arg_syntax_tests {
+    use super::*;
+
+    fn first_table_fn_args(sql: &str) -> Vec<ast::FunctionArg> {
+        let (stmt, _) = relational_syntax(sql).unwrap();
+        let ast::Statement::Query(query) = *stmt else {
+            panic!("expected query");
+        };
+        let ast::SetExpr::Select(select) = *query.body else {
+            panic!("expected select");
+        };
+        match &select.from[0].relation {
+            ast::TableFactor::Table {
+                args: Some(tf_args),
+                ..
+            } => tf_args.args.clone(),
+            ast::TableFactor::Function { args, .. } => args.clone(),
+            other => panic!("unexpected table factor: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_duckdb_assignment_named_args_for_table_functions() {
+        let fts_args = first_table_fn_args(
+            "SELECT doc_id FROM fts_search('docs', 'q', conjunctive := true, k1 := 1.2)",
+        );
+        let fts_named: Vec<String> = fts_args
+            .iter()
+            .filter_map(|a| match a {
+                ast::FunctionArg::Named { name, .. } => Some(ident(name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fts_named, vec!["conjunctive", "k1"]);
+
+        let csv_args =
+            first_table_fn_args("SELECT * FROM read_csv('a.csv', header := true, delim := '|')");
+        let csv_named: Vec<String> = csv_args
+            .iter()
+            .filter_map(|a| match a {
+                ast::FunctionArg::Named { name, .. } => Some(ident(name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(csv_named, vec!["header", "delim"]);
+    }
+}
+
+/// Conservative identifier inventory for materialization pruning. Wildcards and
+/// arithmetic stars retain full rows; COUNT(*) alone does not need every column.
+pub fn referenced_columns(sql: &str) -> Option<std::collections::HashSet<String>> {
+    let tokens = Tokenizer::new(&SQLiteDialect {}, sql).tokenize().ok()?;
+    let tokens = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect::<Vec<_>>();
+    let mut names = std::collections::HashSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            Token::Word(w) => {
+                names.insert(w.value.to_lowercase());
+            }
+            Token::Mul
+                if !(i >= 2
+                    && matches!(tokens[i - 1], Token::LParen)
+                    && matches!(&tokens[i-2],Token::Word(w) if w.value.eq_ignore_ascii_case("count"))) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(names)
+}
+
+fn nonempty_text(e: &ast::Expr) -> Result<(String, String)> {
+    fn args<'a>(e: &'a ast::Expr, want: &str) -> Result<Vec<&'a ast::Expr>> {
+        let ast::Expr::Function(f) = e else {
+            return unsupported("normalization expression");
+        };
+        if name(&f.name)? != want
+            || f.uses_odbc_syntax
+            || !matches!(f.parameters, ast::FunctionArguments::None)
+            || !f.within_group.is_empty()
+            || f.filter.is_some()
+            || f.null_treatment.is_some()
+            || f.over.is_some()
+        {
+            return unsupported("normalization function");
+        }
+        let ast::FunctionArguments::List(a) = &f.args else {
+            return unsupported("normalization arguments");
+        };
+        if a.duplicate_treatment.is_some() || !a.clauses.is_empty() || a.args.len() != 2 {
+            return unsupported("normalization arguments");
+        }
+        a.args
+            .iter()
+            .map(|a| match a {
+                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Ok(e),
+                _ => unsupported("normalization argument"),
+            })
+            .collect()
+    }
+    let a = args(e, "coalesce")?;
+    let n = args(a[0], "nullif")?;
+    if !matches!(n[1],ast::Expr::Value(v) if matches!(&v.value,ast::Value::SingleQuotedString(s) if s.is_empty()))
+    {
+        return unsupported("normalization sentinel");
+    }
+    Ok((column(n[0])?, column(a[1])?))
 }

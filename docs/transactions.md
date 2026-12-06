@@ -92,3 +92,14 @@ python3 tests/recovery/random_crash.py --rounds 20 --seed 20261111
 
 种子重现的是延迟与批量选择，不保证OS调度或具体写入切点相同。脚本只针对Unix/Linux/macOS。
 这扩大了进程故障覆盖，但仍不是真实设备断电或长期压力认证。
+
+## Committed in-process read views
+
+A sole writer may capture up to eight independent read-only views. Each captures
+the committed catalog/header and WAL pages, shares the OS lock lease, and retains
+old page images before subsequent commits/checkpoints replace them. Reads use
+positional I/O, avoiding shared seek offsets. Each view retains at most 256 MiB;
+exhaustion invalidates that reader while durable writer commits continue. These
+views are distinct from analytical column snapshots and are currently Unix only.
+Root close does not release the OS lease until the last view closes. Read-only
+backup exports the captured logical header and pages without writer checkpoint.

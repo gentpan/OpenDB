@@ -140,7 +140,7 @@ fn blocking_sort_aggregate_and_topk_match_materialized_execution() {
     }
     let mut failing = db
         .stream_sql(
-            "SELECT id FROM events ORDER BY id",
+            "SELECT id FROM events ORDER BY id DESC",
             &[],
             options(2, 65536, 7),
         )
@@ -357,4 +357,104 @@ fn blocking_execution_is_lazy_and_cancelled_before_any_heap_read() {
     drop(stream);
     db.write_page(&original).unwrap();
     db.check().unwrap();
+}
+
+#[test]
+fn next_stream_batch_emits_columnar_over_analytics_with_offset_limit_and_budget_fallback() {
+    use opendb::StreamBatch;
+    let f = Fixture::new();
+    let mut db = Database::create(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE items(id BIGINT PRIMARY KEY, tag TEXT NOT NULL, score INTEGER NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    let stmt = db.prepare("INSERT INTO items VALUES (?,?,?)").unwrap();
+    db.begin().unwrap();
+    for id in 0..17_000i64 {
+        db.execute_prepared(
+            &stmt,
+            &[
+                Value::Integer(id),
+                Value::Text(format!("tag-{}", id % 7)),
+                Value::Integer(id % 11),
+            ],
+        )
+        .unwrap();
+    }
+    db.commit().unwrap();
+    db.checkpoint().unwrap();
+
+    // Unfiltered scan yields Columnar batches with limit/offset honored.
+    let mut stream = db
+        .stream_sql(
+            "SELECT tag, id FROM items LIMIT 300 OFFSET 100",
+            &[],
+            options(128, 1024 * 1024, 1024),
+        )
+        .unwrap();
+    let mut saw_columnar = false;
+    let mut got_ids = Vec::new();
+    while let Some(batch) = stream.next_stream_batch().unwrap() {
+        match batch {
+            StreamBatch::Columnar {
+                batch,
+                projection,
+                rows,
+                offset,
+                len,
+            } => {
+                saw_columnar = true;
+                for pos in offset..offset + len {
+                    let sr = rows.as_ref().map_or(pos, |r| r[pos]);
+                    let id = match batch.columns()[projection[1]].value(sr).unwrap() {
+                        Value::Integer(v) => v,
+                        _ => unreachable!(),
+                    };
+                    got_ids.push(id);
+                }
+            }
+            StreamBatch::Rows(rows) => {
+                for r in rows {
+                    let Value::Integer(id) = r[1] else {
+                        unreachable!()
+                    };
+                    got_ids.push(id);
+                }
+            }
+        }
+    }
+    assert!(saw_columnar);
+    assert_eq!(got_ids, (100..400).collect::<Vec<_>>());
+    drop(stream);
+
+    // Filtered scan preserves selection indices across Columnar batches.
+    let expected = db
+        .execute("SELECT id, score FROM items WHERE score = 3", &[])
+        .unwrap()
+        .rows;
+    let mut fstream = db
+        .stream_sql(
+            "SELECT id, score FROM items WHERE score = 3",
+            &[],
+            options(2048, 4 * 1024 * 1024, 2048),
+        )
+        .unwrap();
+    let mut actual = Vec::new();
+    while let Some(batch) = fstream.next_batch().unwrap() {
+        actual.extend(batch);
+    }
+    assert_eq!(actual, expected);
+    drop(fstream);
+
+    // Tight memory budget falls back gracefully to Rows without exceeding budget.
+    let mut tight = db
+        .stream_sql(
+            "SELECT id, tag FROM items LIMIT 10",
+            &[],
+            options(4, 256, 4),
+        )
+        .unwrap();
+    let first = tight.next_stream_batch().unwrap().unwrap();
+    assert!(matches!(first, StreamBatch::Rows(r) if r.len() <= 4));
 }

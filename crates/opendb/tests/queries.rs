@@ -365,3 +365,104 @@ fn point_row_path_matches_stream_for_residual_nulls_pagination_and_budgets() {
     );
     db.check().unwrap();
 }
+
+#[test]
+fn sparse_wide_heap_filters_groups_normalized_visitors_and_order_match_full_columns() {
+    let f = Fixture::new();
+    let mut db = Database::create(&f.0).unwrap();
+    let mut columns = vec![
+        Column {
+            name: "id".into(),
+            data_type: DataType::Integer,
+            nullable: false,
+        },
+        Column {
+            name: "g".into(),
+            data_type: DataType::Text,
+            nullable: true,
+        },
+        Column {
+            name: "hash".into(),
+            data_type: DataType::Text,
+            nullable: false,
+        },
+        Column {
+            name: "user_id".into(),
+            data_type: DataType::Text,
+            nullable: false,
+        },
+        Column {
+            name: "n".into(),
+            data_type: DataType::Integer,
+            nullable: true,
+        },
+    ];
+    for i in 0..24 {
+        columns.push(Column {
+            name: format!("pad{i}"),
+            data_type: DataType::Text,
+            nullable: false,
+        });
+    }
+    db.create_table_with_primary_key(
+        Schema {
+            name: "wide".into(),
+            columns,
+        },
+        "id",
+    )
+    .unwrap();
+    let rows = (0..400)
+        .map(|i| {
+            let mut row = vec![
+                Value::Integer(i),
+                if i % 11 == 0 {
+                    Value::Null
+                } else {
+                    Value::Text(["one", "skip", "中文"][i as usize % 3].into())
+                },
+                Value::Text(if i % 3 == 0 {
+                    String::new()
+                } else {
+                    format!("hash-{}", i % 19)
+                }),
+                Value::Text(format!("user-{}", i % 23)),
+                if i % 7 == 0 {
+                    Value::Null
+                } else {
+                    Value::Integer(i % 31)
+                },
+            ];
+            for j in 0..24 {
+                row.push(Value::Text(format!("{i}-{j}-{}", "é".repeat(30))));
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    db.insert_batch("wide", &rows).unwrap();
+    let queries = [
+        "SELECT g,count(*),count(n),sum(n),min(n),max(n),avg(n) FROM wide WHERE NOT (g='skip' OR n IS NULL) GROUP BY g ORDER BY g",
+        "SELECT g,count(DISTINCT COALESCE(NULLIF(hash,''),user_id)) FROM wide GROUP BY g ORDER BY g",
+        "SELECT id,user_id FROM wide WHERE (g='one' AND n>3) OR (NOT (n IS NULL) AND id<50) ORDER BY user_id,id",
+        "SELECT count(*) FROM wide",
+        "SELECT count(*),min(id),max(id) FROM wide GROUP BY g ORDER BY 2",
+        "SELECT DISTINCT g FROM wide ORDER BY g",
+        "SELECT pad17 FROM wide WHERE g IS NULL ORDER BY pad17 LIMIT 3",
+    ];
+    let expected = queries
+        .iter()
+        .map(|q| db.execute(q, &[]).unwrap().rows)
+        .collect::<Vec<_>>();
+    assert_eq!(expected[3], vec![vec![Value::Integer(400)]]);
+    assert_eq!(
+        db.execute(queries[0], &[]).unwrap().access_path,
+        Some(AccessPath::HeapScan)
+    );
+    // Published full-width columns are an independent source for the same bound
+    // queries; sparse heap placeholders must never enter a filter or aggregate.
+    db.refresh_column_snapshot("wide").unwrap();
+    for (q, rows) in queries.iter().zip(expected) {
+        assert_eq!(db.execute(q, &[]).unwrap().rows, rows, "{q}");
+    }
+    db.check().unwrap();
+}

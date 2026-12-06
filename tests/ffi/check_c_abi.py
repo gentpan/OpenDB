@@ -25,7 +25,7 @@ def main():
         headers = sdk / "include"
         examples = sdk / "examples/c"
     with tempfile.TemporaryDirectory(prefix="opendb-c-abi-") as folder:
-        for client in ("basic", "streaming", "aggregation"):
+        for client in ("basic", "streaming", "aggregation", "relational", "arrow", "encryption"):
             executable = pathlib.Path(folder) / f"c_{client}"
             database = pathlib.Path(folder) / f"{client}.odb"
             subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",

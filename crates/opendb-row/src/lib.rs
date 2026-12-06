@@ -3,6 +3,9 @@ use opendb_common::{Decoder, Error, PageId, Result};
 use opendb_storage::{MAX_PAYLOAD, Page, PageStore};
 use std::collections::HashSet;
 
+mod overflow;
+pub use overflow::{MAX_LOGICAL_RECORD, OVERFLOW_PAGE_KIND};
+
 pub const HEAP_PAGE_KIND: u16 = 1;
 const HEADER: usize = 32;
 const SLOT: usize = 12;
@@ -107,14 +110,15 @@ fn layout(page: &Page, table_id: u64) -> Result<Layout> {
 }
 
 // Only called with a fully validated canonical layout and no slot reuse.
-fn append_batch_to_page(
+fn append_batch_to_page<T: AsRef<[u8]>>(
     page: &mut Page,
     info: &mut Layout,
-    values: &[Vec<u8>],
+    values: &[T],
     records: &mut Vec<RecordId>,
 ) -> bool {
     let before = records.len();
     while let Some(value) = values.get(records.len()) {
+        let value = value.as_ref();
         if value.len() + SLOT > info.end - HEADER - info.count * SLOT {
             break;
         }
@@ -269,8 +273,18 @@ impl Heap {
         SlottedPage::decode(&store.read_page(id)?, self.table_id)
     }
     /// Advisory in-memory location. Ownership and capacity are always revalidated.
-    /// Callers clear the hint after deletions/shrinking updates to reuse earlier space.
+    /// Callers may point directly at reclaimed Heap pages after deletion/shrink.
+    /// None starts at the root; owner, CRC, capacity and links remain checked.
     pub fn insert_with_hint(
+        &self,
+        store: &mut impl PageStore,
+        value: &[u8],
+        hint: Option<PageId>,
+    ) -> Result<RecordId> {
+        let value = overflow::store_value(store, self.table_id, value)?;
+        self.insert_with_hint_stored(store, &value, hint)
+    }
+    fn insert_with_hint_stored(
         &self,
         store: &mut impl PageStore,
         value: &[u8],
@@ -279,12 +293,10 @@ impl Heap {
         if value.len() > MAX_RECORD_SIZE {
             return Err(Error::Invalid("record exceeds single-page limit".into()));
         }
-        if let Some(id) = hint
-            && let (Some(record), _) = self.try_insert(store, id, value)?
-        {
-            return Ok(record);
-        }
-        self.insert(store, value)
+        // An advisory cursor already skips earlier free slots. Keep moving
+        // forward when a larger record outgrows its current page instead of
+        // rescanning the entire prefix for every change in record size.
+        self.insert_stored_from(store, value, hint.unwrap_or(self.root))
     }
     /// Fill each validated append page before publishing its next image.
     /// Tombstone reuse and page transitions retain the scalar insertion rules.
@@ -293,6 +305,14 @@ impl Heap {
         &self,
         store: &mut impl PageStore,
         values: &[Vec<u8>],
+        hint: Option<PageId>,
+    ) -> Result<Vec<RecordId>> {
+        self.insert_batch_mode(store, values, hint, None)
+    }
+    pub fn insert_batch_slices_with_hint(
+        &self,
+        store: &mut impl PageStore,
+        values: &[&[u8]],
         hint: Option<PageId>,
     ) -> Result<Vec<RecordId>> {
         self.insert_batch_mode(store, values, hint, None)
@@ -306,16 +326,26 @@ impl Heap {
     ) -> Result<Vec<RecordId>> {
         self.insert_batch_mode(store, values, hint, Some(boundary))
     }
-    fn insert_batch_mode(
+    fn insert_batch_mode<T: AsRef<[u8]>>(
         &self,
         store: &mut impl PageStore,
-        values: &[Vec<u8>],
+        values: &[T],
+        hint: Option<PageId>,
+        boundary: Option<HeapBoundary>,
+    ) -> Result<Vec<RecordId>> {
+        let stored = values
+            .iter()
+            .map(|v| overflow::store_value(store, self.table_id, v.as_ref()))
+            .collect::<Result<Vec<_>>>()?;
+        self.insert_batch_stored(store, &stored, hint, boundary)
+    }
+    fn insert_batch_stored(
+        &self,
+        store: &mut impl PageStore,
+        values: &[std::borrow::Cow<'_, [u8]>],
         mut hint: Option<PageId>,
         boundary: Option<HeapBoundary>,
     ) -> Result<Vec<RecordId>> {
-        if values.iter().any(|v| v.len() > MAX_RECORD_SIZE) {
-            return Err(Error::Invalid("record exceeds single-page limit".into()));
-        }
         let mut records = Vec::with_capacity(values.len());
         let mut tail_probe = hint;
         while records.len() < values.len() {
@@ -343,9 +373,9 @@ impl Heap {
                 }
             }
             let first = if let Some(boundary) = boundary {
-                self.append_after(store, &values[records.len()], hint, boundary)?
+                self.append_after_stored(store, &values[records.len()], hint, boundary)?
             } else {
-                self.insert_with_hint(store, &values[records.len()], hint)?
+                self.insert_with_hint_stored(store, &values[records.len()], hint)?
             };
             records.push(first);
             hint = Some(first.page);
@@ -364,6 +394,16 @@ impl Heap {
     /// Append a new slot at the true tail, never reuse a prefix tombstone.
     /// The caller validates the persisted boundary before exposing a read view.
     pub fn append_after(
+        &self,
+        store: &mut impl PageStore,
+        value: &[u8],
+        hint: Option<PageId>,
+        boundary: HeapBoundary,
+    ) -> Result<RecordId> {
+        let value = overflow::store_value(store, self.table_id, value)?;
+        self.append_after_stored(store, &value, hint, boundary)
+    }
+    fn append_after_stored(
         &self,
         store: &mut impl PageStore,
         value: &[u8],
@@ -485,10 +525,22 @@ impl Heap {
         ))
     }
     pub fn insert(&self, store: &mut impl PageStore, value: &[u8]) -> Result<RecordId> {
+        let value = overflow::store_value(store, self.table_id, value)?;
+        self.insert_stored(store, &value)
+    }
+    fn insert_stored(&self, store: &mut impl PageStore, value: &[u8]) -> Result<RecordId> {
+        self.insert_stored_from(store, value, self.root)
+    }
+    fn insert_stored_from(
+        &self,
+        store: &mut impl PageStore,
+        value: &[u8],
+        start: PageId,
+    ) -> Result<RecordId> {
         if value.len() > MAX_RECORD_SIZE {
             return Err(Error::Invalid("record exceeds single-page limit".into()));
         }
-        let mut id = self.root;
+        let mut id = start;
         let mut visited = HashSet::new();
         loop {
             if !visited.insert(id) {
@@ -512,7 +564,8 @@ impl Heap {
         id: RecordId,
         visitor: impl FnOnce(&[u8]) -> Result<R>,
     ) -> Result<Option<R>> {
-        store.with_page(id.page, |page| {
+        let mut visitor = Some(visitor);
+        let raw = store.with_page(id.page, |page| {
             let info = layout(page, self.table_id)?;
             if id.slot as usize >= info.count {
                 return Ok(None);
@@ -523,15 +576,32 @@ impl Heap {
             }
             let offset = u16_at(&page.payload, start) as usize;
             let len = u16_at(&page.payload, start + 2) as usize;
-            visitor(&page.payload[offset..offset + len]).map(Some)
-        })
+            let bytes = &page.payload[offset..offset + len];
+            if bytes.starts_with(b"OVR1") {
+                Ok(Some(Err(bytes.to_vec())))
+            } else {
+                visitor.take().expect("one visitor")(bytes).map(|r| Some(Ok(r)))
+            }
+        })?;
+        match raw {
+            None => Ok(None),
+            Some(Ok(r)) => Ok(Some(r)),
+            Some(Err(bytes)) => visitor.take().expect("one visitor")(&overflow::load_value(
+                store,
+                self.table_id,
+                &bytes,
+            )?)
+            .map(Some),
+        }
     }
     /// A covered ID cannot have been reused: a missing generation is corruption,
     /// while a tombstone with the original generation represents a deletion.
     pub fn get_covered(&self, store: &mut impl PageStore, id: RecordId) -> Result<Option<Vec<u8>>> {
-        store.with_page(id.page, |page| {
+        let raw = store.with_page(id.page, |page| {
             Ok(Self::covered_record(page, &layout(page, self.table_id)?, id)?.map(<[u8]>::to_vec))
-        })
+        })?;
+        raw.map(|b| overflow::load_value(store, self.table_id, &b).map(|v| v.into_owned()))
+            .transpose()
     }
     /// Visit covered records in input order. Adjacent IDs on the same heap page
     /// share page validation, and the encoded bytes are borrowed for the callback.
@@ -541,14 +611,9 @@ impl Heap {
         ids: &[RecordId],
         mut visit: impl FnMut(Option<&[u8]>) -> Result<()>,
     ) -> Result<()> {
-        for group in ids.chunk_by(|left, right| left.page == right.page) {
-            store.with_page(group[0].page, |page| {
-                let info = layout(page, self.table_id)?;
-                for &id in group {
-                    visit(Self::covered_record(page, &info, id)?)?;
-                }
-                Ok(())
-            })?;
+        for &id in ids {
+            let bytes = self.get_covered(store, id)?;
+            visit(bytes.as_deref())?;
         }
         Ok(())
     }
@@ -567,6 +632,10 @@ impl Heap {
         Ok(Some(&page.payload[offset..offset + len]))
     }
     pub fn update(&self, store: &mut impl PageStore, id: RecordId, value: &[u8]) -> Result<()> {
+        let value = overflow::store_value(store, self.table_id, value)?;
+        self.update_stored(store, id, &value)
+    }
+    fn update_stored(&self, store: &mut impl PageStore, id: RecordId, value: &[u8]) -> Result<()> {
         let mut raw = store.read_page(id.page)?;
         let info = layout(&raw, self.table_id)?;
         if id.slot as usize >= info.count {
@@ -593,6 +662,62 @@ impl Heap {
             store.write_owned_page(page.encode(id.page)?)?;
         }
         Ok(deleted)
+    }
+    /// Delete a batch of record IDs grouped by page so each touched heap page
+    /// is decoded, updated and re-encoded once.
+    pub fn delete_batch(&self, store: &mut impl PageStore, ids: &[RecordId]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable_by_key(|id| (id.page, id.slot));
+        let mut deleted = 0usize;
+        let mut start = 0usize;
+        while start < sorted.len() {
+            let page_id = sorted[start].page;
+            let mut end = start + 1;
+            while end < sorted.len() && sorted[end].page == page_id {
+                end += 1;
+            }
+            let mut page = self.load(store, page_id)?;
+            let mut modified = false;
+            for &id in &sorted[start..end] {
+                if page.delete(id.slot, id.generation) {
+                    deleted += 1;
+                    modified = true;
+                }
+            }
+            if modified {
+                store.write_owned_page(page.encode(page_id)?)?;
+            }
+            start = end;
+        }
+        Ok(deleted)
+    }
+    /// Collect every page owned by this heap (slotted heap pages and live overflow chains).
+    pub fn collect_pages(&self, store: &mut impl PageStore) -> Result<Vec<PageId>> {
+        let mut pages = Vec::new();
+        let mut visited = HashSet::new();
+        let mut id = self.root;
+        while id != 0 {
+            if !visited.insert(id) {
+                return Err(Error::Corrupt("heap page cycle".into()));
+            }
+            let page = store.read_page(id)?;
+            let info = layout(&page, self.table_id)?;
+            pages.push(id);
+            for slot in 0..info.count {
+                let start = HEADER + slot * SLOT;
+                if page.payload[start + 8] == 1 {
+                    let offset = u16_at(&page.payload, start) as usize;
+                    let len = u16_at(&page.payload, start + 2) as usize;
+                    let bytes = &page.payload[offset..offset + len];
+                    overflow::collect_pages(store, self.table_id, bytes, &mut pages)?;
+                }
+            }
+            id = info.next;
+        }
+        Ok(pages)
     }
     pub fn scan(&self, store: &mut impl PageStore) -> Result<Vec<(RecordId, Vec<u8>)>> {
         let mut records = Vec::new();
@@ -700,6 +825,7 @@ impl HeapCursor {
         visit: &mut impl FnMut(RecordId, &[u8]) -> Result<()>,
     ) -> Result<usize> {
         let mut records = 0;
+        let mut logical_bytes = 0usize;
         while self.id != 0 && records < limit {
             if self.page.is_none() {
                 if !self.visited.insert(self.id) {
@@ -731,15 +857,24 @@ impl HeapCursor {
                 if page.payload[start + 8] == 1 {
                     let offset = u16_at(&page.payload, start) as usize;
                     let len = u16_at(&page.payload, start + 2) as usize;
+                    let logical = overflow::load_value(
+                        store,
+                        self.heap.table_id,
+                        &page.payload[offset..offset + len],
+                    )?;
                     visit(
                         RecordId {
                             page: self.id,
                             slot: index as u16,
                             generation: u32_at(&page.payload, start + 4),
                         },
-                        &page.payload[offset..offset + len],
+                        &logical,
                     )?;
                     records += 1;
+                    logical_bytes = logical_bytes.saturating_add(logical.len());
+                    if logical_bytes >= 1024 * 1024 {
+                        return Ok(records);
+                    }
                 }
             }
             if self.slot == info.count {
@@ -766,6 +901,36 @@ impl HeapCursor {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    #[test]
+    fn overflow_chain_rejects_content_owner_and_cycle_corruption() {
+        let mut store = Memory::default();
+        let heap = Heap::create(&mut store, 91).unwrap();
+        let bytes = vec![42; 50_000];
+        let id = heap.insert(&mut store, &bytes).unwrap();
+        assert_eq!(heap.get(&mut store, id).unwrap(), Some(bytes));
+        let page = store
+            .0
+            .values()
+            .find(|p| p.kind == OVERFLOW_PAGE_KIND)
+            .unwrap()
+            .clone();
+        for case in 0..3 {
+            let mut bad = page.clone();
+            match case {
+                0 => bad.payload[28] ^= 1,
+                1 => bad.payload[4] ^= 1,
+                _ => bad.payload[20..28].copy_from_slice(&bad.id.to_le_bytes()),
+            };
+            store.0.insert(page.id, bad);
+            assert!(heap.get(&mut store, id).is_err());
+            store.0.insert(page.id, page.clone());
+        }
+        let escaped = heap.insert(&mut store, b"OVR1literal").unwrap();
+        assert_eq!(
+            heap.get(&mut store, escaped).unwrap().unwrap(),
+            b"OVR1literal"
+        );
+    }
     #[test]
     fn equal_size_update_matches_canonical_rebuild_and_validates_whole_page() {
         let mut store = Memory::default();
@@ -953,6 +1118,100 @@ mod tests {
     }
     #[derive(Default)]
     struct Memory(BTreeMap<PageId, Page>);
+    #[derive(Default)]
+    struct CountingMemory {
+        inner: Memory,
+        reads: Vec<PageId>,
+    }
+    impl PageStore for CountingMemory {
+        fn read_page(&mut self, id: PageId) -> Result<Page> {
+            self.reads.push(id);
+            self.inner.read_page(id)
+        }
+        fn write_page(&mut self, page: &Page) -> Result<()> {
+            self.inner.write_page(page)
+        }
+        fn allocate_page(&mut self) -> Result<PageId> {
+            self.inner.allocate_page()
+        }
+        fn sync(&mut self) -> Result<()> {
+            self.inner.sync()
+        }
+    }
+    #[test]
+    fn full_non_tail_hint_advances_without_reading_the_old_prefix() {
+        let mut store = CountingMemory::default();
+        let heap = Heap::create(&mut store, 41).unwrap();
+        let mut pages = vec![heap.root];
+        for _ in 1..100 {
+            pages.push(store.allocate_page().unwrap());
+        }
+        for (i, id) in pages.iter().enumerate() {
+            let mut page = SlottedPage::new(41);
+            page.next = pages.get(i + 1).copied().unwrap_or(0);
+            page.insert(if i == 99 {
+                b"small"
+            } else {
+                &[7; MAX_RECORD_SIZE]
+            })
+            .unwrap()
+            .unwrap();
+            store.write_page(&page.encode(*id).unwrap()).unwrap();
+        }
+        store.reads.clear();
+        let row = heap
+            .insert_with_hint(&mut store, &[9; 100], Some(pages[98]))
+            .unwrap();
+        assert_eq!(row.page, pages[99]);
+        assert_eq!(store.reads, pages[98..]);
+        assert_eq!(heap.get(&mut store, row).unwrap(), Some(vec![9; 100]));
+        // Forward traversal keeps ownership, canonical-layout and cycle checks.
+        let mut broken = store.inner.0[&pages[98]].clone();
+        broken.payload[12..20].copy_from_slice(&pages[98].to_le_bytes());
+        store.write_page(&broken).unwrap();
+        assert!(matches!(
+            heap.insert_with_hint(&mut store, &[9; 100], Some(pages[98])),
+            Err(Error::Corrupt(_))
+        ));
+        let other = Heap::create(&mut store, 42).unwrap();
+        assert!(matches!(
+            heap.insert_with_hint(&mut store, b"x", Some(other.root)),
+            Err(Error::Corrupt(_))
+        ));
+    }
+    #[test]
+    fn reclaimed_tail_cursor_avoids_reading_the_unchanged_prefix() {
+        let mut store = CountingMemory::default();
+        let heap = Heap::create(&mut store, 71).unwrap();
+        let mut pages = vec![heap.root];
+        for _ in 1..100 {
+            pages.push(store.allocate_page().unwrap());
+        }
+        let mut ids = Vec::new();
+        for (i, id) in pages.iter().enumerate() {
+            let mut page = SlottedPage::new(71);
+            page.next = pages.get(i + 1).copied().unwrap_or(0);
+            let (slot, generation) = page.insert(&[7; MAX_RECORD_SIZE]).unwrap().unwrap();
+            ids.push(RecordId {
+                page: *id,
+                slot,
+                generation,
+            });
+            store.write_page(&page.encode(*id).unwrap()).unwrap();
+        }
+        for id in &ids[97..] {
+            assert!(heap.delete(&mut store, *id).unwrap());
+        }
+        store.reads.clear();
+        let row = heap
+            .insert_with_hint(&mut store, &[9; 100], Some(ids[97].page))
+            .unwrap();
+        assert_eq!(row.page, ids[97].page);
+        assert_eq!(store.reads, vec![pages[97]]);
+        assert_ne!(row.generation, ids[97].generation);
+        assert_eq!(heap.get(&mut store, row).unwrap(), Some(vec![9; 100]));
+    }
+
     impl PageStore for Memory {
         fn read_page(&mut self, id: PageId) -> Result<Page> {
             self.0
@@ -1139,5 +1398,32 @@ mod tests {
             heap.with_record::<()>(&mut store, first, |_| panic!("corrupt callback"))
                 .is_err()
         );
+    }
+    #[test]
+    fn batch_delete_updates_shared_pages_once_and_preserves_remaining_slots() {
+        let mut store = Memory::default();
+        let heap = Heap::create(&mut store, 23).unwrap();
+        let payload = vec![b"row-payload".to_vec(); 64];
+        let ids = heap
+            .insert_batch_with_hint(&mut store, &payload, None)
+            .unwrap();
+        let to_delete: Vec<_> = ids.iter().step_by(2).copied().collect();
+        let mut shuffled = to_delete.clone();
+        shuffled.reverse();
+        assert_eq!(
+            heap.delete_batch(&mut store, &shuffled).unwrap(),
+            to_delete.len()
+        );
+        assert_eq!(heap.delete_batch(&mut store, &shuffled).unwrap(), 0);
+        for (i, &id) in ids.iter().enumerate() {
+            if i % 2 == 0 {
+                assert!(heap.get(&mut store, id).unwrap().is_none());
+            } else {
+                assert_eq!(
+                    heap.get(&mut store, id).unwrap().as_deref(),
+                    Some(b"row-payload".as_slice())
+                );
+            }
+        }
     }
 }

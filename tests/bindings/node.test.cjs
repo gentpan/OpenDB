@@ -195,3 +195,101 @@ test('sync and worker backup preserve values, independence, FIFO and staged tran
   await worker.rollback(); assert.equal((await worker.query('SELECT COUNT(*) FROM t WHERE id = 7')).rows[0][0],0n);
   workerCopy.close(); await worker.close();
 });
+
+test('commercial Node ergonomics: inMemory, createIfMissing, pluck, raw, iterate, columns, savepoints, snapshots, info, Zero-ETL', async t => {
+  const path = fixture(t);
+  const auto1 = new Database(path, { createIfMissing: true });
+  auto1.execScript(`
+    -- semicolon inside comment ;
+    CREATE TABLE items(id BIGINT PRIMARY KEY, tag TEXT, amt DOUBLE);
+    INSERT INTO items VALUES (1, 'a;b', 1.5), (2, 'c', 2.5);
+  `);
+  assert.equal(auto1.check() >= 2n, true);
+  const inf = auto1.info();
+  assert.equal(inf.pageSize, 4096);
+  assert.equal(inf.uuid.length, 32);
+  auto1.close();
+
+  const auto2 = new Database(path, { createIfMissing: true });
+  t.after(() => auto2.close());
+  assert.equal(auto2.execute('SELECT COUNT(*) FROM items').rows[0][0], 2n);
+
+  // better-sqlite3 style Statement API + columns()
+  const st = auto2.prepare('SELECT id, tag, amt FROM items ORDER BY id');
+  assert.equal(st.source, 'SELECT id, tag, amt FROM items ORDER BY id');
+  assert.deepEqual(st.columns().map(c => c.name), ['id', 'tag', 'amt']);
+  assert.deepEqual(st.raw().all(), [[1n, 'a;b', 1.5], [2n, 'c', 2.5]]);
+  assert.deepEqual(st.raw(false).pluck().all(), [1n, 2n]);
+  assert.equal(st.get(), 1n);
+  st.pluck(false).raw(false);
+  assert.deepEqual([...st.iterate()], [{ id: 1n, tag: 'a;b', amt: 1.5 }, { id: 2n, tag: 'c', amt: 2.5 }]);
+  st.close();
+
+  // Savepoints + transactionFn + readSnapshot
+  const addItem = auto2.transactionFn((id, tag, amt) => {
+    auto2.execute('INSERT INTO items VALUES (?, ?, ?)', [id, tag, float(amt)]);
+    auto2.savepoint('sp');
+    auto2.execute('INSERT INTO items VALUES (?, ?, ?)', [id + 100, 'drop', float(0)]);
+    auto2.rollbackToSavepoint('sp');
+    auto2.releaseSavepoint('sp');
+  });
+  addItem(3, 'd', 4.0);
+  const snap = auto2.readSnapshot();
+  t.after(() => snap.close());
+  auto2.execute('INSERT INTO items VALUES (?, ?, ?)', [4, 'e', float(5.0)]);
+  assert.equal(snap.execute('SELECT COUNT(*) FROM items').rows[0][0], 3n);
+  assert.equal(auto2.execute('SELECT COUNT(*) FROM items').rows[0][0], 4n);
+
+  // :memory: + Zero-ETL CSV/Parquet in both Database and AsyncDatabase
+  const mem = Database.inMemory();
+  t.after(() => mem.close());
+  const pq = `${path}.parquet`;
+  mem.exec('CREATE TABLE src(k TEXT, v BIGINT)');
+  mem.exec("INSERT INTO src VALUES ('x', 10), ('y', 20)");
+  mem.exec(`COPY src TO '${pq}' (FORMAT parquet, COMPRESSION 'snappy')`);
+  assert.equal(mem.execute(`SELECT SUM(v) FROM '${pq}'`).rows[0][0], 30n);
+
+  const asyncMem = await AsyncDatabase.inMemory();
+  t.after(() => asyncMem.close());
+  await asyncMem.exec('CREATE TABLE t(id BIGINT)');
+  await asyncMem.begin();
+  await asyncMem.savepoint('sp_a');
+  await asyncMem.exec('INSERT INTO t VALUES (1)');
+  await asyncMem.rollbackToSavepoint('sp_a');
+  await asyncMem.releaseSavepoint('sp_a');
+  await asyncMem.commit();
+  assert.equal((await asyncMem.query('SELECT COUNT(*) FROM t')).rows[0][0], 0n);
+  assert.equal((await asyncMem.info()).pageSize, 4096);
+  assert.equal((await asyncMem.check()) >= 2n, true);
+});
+
+test('encryption (passphrase & rawKey), busyTimeoutMs, and BM25 FTS across sync & async', async (t) => {
+  const path = fixture(t);
+  const enc = Database.create(path, { passphrase: 'node-secret', busyTimeoutMs: 500, cachePages: 128 });
+  enc.exec('CREATE TABLE docs(id BIGINT PRIMARY KEY, body TEXT NOT NULL)');
+  enc.exec("INSERT INTO docs VALUES (1, 'vectorized engine kernel'), (2, 'gardening roses')");
+  enc.exec("CALL create_fts_index('docs', 'id', 'body')");
+  enc.close();
+
+  assert.throws(() => Database.open(path), /passphrase|key|decrypt/i);
+  assert.throws(() => Database.open(path, { passphrase: 'wrong' }), /key|decrypt|passphrase/i);
+  assert.throws(() => new Database(path, { create: true, passphrase: 'a', rawKey: Buffer.alloc(32, 1) }));
+
+  const asyncEnc = await AsyncDatabase.open(path, { passphrase: 'node-secret', busyTimeoutMs: 500 });
+  const res = await asyncEnc.query("SELECT doc_id FROM fts_search('docs', 'vectorized kernel', conjunctive := true)");
+  assert.deepEqual(res.rows, [[1n]]);
+  await asyncEnc.close();
+
+  const rawPath = `${path}.raw`;
+  const rawKey = Buffer.alloc(32, 0x5a);
+  const shared = new SharedArrayBuffer(32);
+  assert.throws(() => Database.create(rawPath, { rawKey: Buffer.from(shared) }), /SharedArrayBuffer/);
+  const dbRaw = Database.create(rawPath, { rawKey });
+  dbRaw.exec('CREATE TABLE kv(k BIGINT PRIMARY KEY, v TEXT)');
+  dbRaw.exec("INSERT INTO kv VALUES (9, 'raw-node')");
+  dbRaw.close();
+
+  const reopened = Database.open(rawPath, { rawKey: new Uint8Array(rawKey) });
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.execute('SELECT v FROM kv WHERE k = 9').rows, [['raw-node']]);
+});

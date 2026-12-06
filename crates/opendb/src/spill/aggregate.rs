@@ -2,7 +2,7 @@
 //! intermediate summaries are joined two at a time using the shared spill quota.
 use super::*;
 use crate::DataType;
-use opendb_executor::Aggregate;
+use opendb_executor::{Aggregate, RunningAverage};
 
 fn column(data_type: DataType, nullable: bool) -> OutputColumn {
     OutputColumn {
@@ -70,6 +70,8 @@ struct State {
     sum: i64,
     seen: bool,
     previous: Option<Value>,
+    extreme: Option<Value>,
+    average: RunningAverage,
 }
 impl State {
     fn consume(&mut self, spec: &Aggregate, value: Value) -> Result<()> {
@@ -94,6 +96,20 @@ impl State {
                     .ok_or_else(|| Error::Invalid("SUM INTEGER overflow".into()))?;
                 self.seen = true;
             }
+            Aggregate::Min { .. } | Aggregate::Max { .. } => {
+                let replace = self.extreme.as_ref().is_none_or(|old| {
+                    let order = crate::query::compare_nonnull(&value, old);
+                    if matches!(spec, Aggregate::Min { .. }) {
+                        order.is_lt()
+                    } else {
+                        order.is_gt()
+                    }
+                });
+                if replace {
+                    self.extreme = Some(value);
+                }
+            }
+            Aggregate::Average { .. } => self.average.consume(&value)?,
         }
         Ok(())
     }
@@ -105,6 +121,12 @@ impl State {
         Ok(())
     }
     fn value(&self, spec: &Aggregate) -> Value {
+        if matches!(spec, Aggregate::Min { .. } | Aggregate::Max { .. }) {
+            return self.extreme.clone().unwrap_or(Value::Null);
+        }
+        if matches!(spec, Aggregate::Average { .. }) {
+            return self.average.value();
+        }
         if matches!(spec, Aggregate::SumInteger { .. }) {
             if self.seen {
                 Value::Integer(self.sum)
@@ -140,7 +162,10 @@ fn one_aggregate(
         Aggregate::CountStar | Aggregate::Count { .. } | Aggregate::SumInteger { .. } => {
             DataType::Integer
         }
-        Aggregate::CountDistinct { column } => plan.table.schema.columns[*column].data_type,
+        Aggregate::CountDistinct { column }
+        | Aggregate::Min { column }
+        | Aggregate::Max { column }
+        | Aggregate::Average { column } => plan.input_types()[*column],
     };
     let mut order = vec![ascending(0)];
     if matches!(spec, Aggregate::CountDistinct { .. }) {
@@ -153,11 +178,25 @@ fn one_aggregate(
         column(DataType::Integer, false),
     ];
     let mut sorter = Sorter::new(base.fork(), query, columns, order, token);
+    opendb_executor::validate_predicate(&plan.input_types(), plan.predicate.as_ref())?;
     let mut source = Source::new(plan, view)?;
     let mut ordinal = 0i64;
-    while let Some(batch) = source.next_batch(view, &plan.table)? {
+    while let Some((batch, deleted, selection)) =
+        source.next_batch_with_selection(view, &plan.table)?
+    {
         token.check()?;
-        for row in opendb_executor::filter(&batch, plan.predicate.as_ref())? {
+        let rows = match selection {
+            crate::query::BatchSelection::Selected(sel) => sel,
+            crate::query::BatchSelection::PredicateSatisfied => {
+                opendb_executor::filter_excluding(&batch, None, deleted.as_deref())?
+            }
+            crate::query::BatchSelection::Unfiltered => opendb_executor::filter_excluding(
+                &batch,
+                plan.predicate.as_ref(),
+                deleted.as_deref(),
+            )?,
+        };
+        for row in rows {
             token.check()?;
             let key = keys
                 .iter()
@@ -175,6 +214,9 @@ fn one_aggregate(
                     }
                 }
                 Aggregate::SumInteger { column } => batch.columns()[*column].value(row)?,
+                Aggregate::Min { column }
+                | Aggregate::Max { column }
+                | Aggregate::Average { column } => normalize(batch.columns()[*column].value(row)?)?,
                 Aggregate::CountDistinct { column } => {
                     normalize(batch.columns()[*column].value(row)?)?
                 }

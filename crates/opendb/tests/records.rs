@@ -121,8 +121,14 @@ fn validation_errors_do_not_allocate_or_change_rows() {
     );
     assert!(db.insert("users", &[Value::Integer(1)]).is_err());
     assert!(
-        db.insert("users", &[Value::Integer(1), Value::Text("x".repeat(5000))])
-            .is_err()
+        db.insert(
+            "users",
+            &[
+                Value::Integer(1),
+                Value::Text("x".repeat(opendb_row::MAX_LOGICAL_RECORD + 1))
+            ]
+        )
+        .is_err()
     );
     assert_eq!(db.info().page_count, count);
     assert!(db.scan("users").unwrap().is_empty());

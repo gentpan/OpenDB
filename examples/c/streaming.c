@@ -97,7 +97,7 @@ int main(int argc,char **argv) {
     CHECK(odb_cancellation_free(ctx.token));options.cancellation=NULL;CHECK(odb_row_free(ctx.kept));ctx=(struct context){0};assert(rmdir(scratch)==0);assert(mkdir(scratch,0700)==0);
     CHECK(odb_prepare(db,"SELECT id,name FROM events WHERE id>=? ORDER BY id DESC",&insert));
     CHECK(odb_statement_stream_spill(db,insert,&lower,1,&options,&spill,&delivered));assert(delivered==50);CHECK(odb_statement_free(insert));insert=NULL;
-    spill.max_bytes=48;assert(odb_execute_stream_spill(db,"SELECT id,name FROM events ORDER BY id",NULL,0,&options,&spill,&delivered)==ODB_INVALID && delivered==0);assert(rmdir(scratch)==0);
+    spill.max_bytes=48;assert(odb_execute_stream_spill(db,"SELECT id,name FROM events ORDER BY id DESC",NULL,0,&options,&spill,&delivered)==ODB_INVALID && delivered==0);assert(rmdir(scratch)==0);
     CHECK(odb_close(db));db=NULL;
     odb_value saved={0};CHECK(odb_row_value(ctx.kept,1,&saved));assert(saved.tag==ODB_TEXT && saved.len>=7);
     CHECK(odb_row_free(ctx.kept));

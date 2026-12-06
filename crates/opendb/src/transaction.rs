@@ -3,8 +3,17 @@ use opendb_catalog::Catalog;
 use opendb_storage::{MAX_PAYLOAD, Storage};
 use std::{collections::BTreeMap, sync::Arc};
 
-// Bound staged payloads to 16 MiB. Savepoints/serialization add overhead.
-const MAX_STAGED_PAGES: usize = 4096;
+// Bound staged payloads to 256 MiB (65,536 pages). Savepoints/serialization add overhead.
+const MAX_STAGED_PAGES: usize = 65_536;
+
+pub(crate) struct TxStagedTable {
+    pub table_name: String,
+    pub table_id: u64,
+    pub pk_col: usize,
+    pub pk_anchor: PageId,
+    pub last_pk: Option<i64>,
+    pub stager: opendb_column::AnalyticsColumnStager,
+}
 
 #[derive(Clone)]
 pub(crate) struct Changes {
@@ -13,6 +22,23 @@ pub(crate) struct Changes {
     pub catalog_root: PageId,
     pub features: u64,
     pub heap_hints: BTreeMap<u64, PageId>,
+    // First reclaimed page since the last insertion in this transaction.
+    pub reclaim_hints: BTreeMap<u64, PageId>,
+    pub freelist_root: PageId,
+    pub freelist_head: Option<crate::freelist::FreelistHead>,
+    page_undo: Vec<(PageId, Option<Arc<Page>>)>,
+    undo_active: bool,
+}
+pub(crate) struct ChangesCheckpoint {
+    undo_start: usize,
+    had_undo: bool,
+    page_count: u64,
+    catalog_root: PageId,
+    features: u64,
+    freelist_root: PageId,
+    freelist_head: Option<crate::freelist::FreelistHead>,
+    heap_hints: BTreeMap<u64, PageId>,
+    reclaim_hints: BTreeMap<u64, PageId>,
 }
 impl Changes {
     pub fn new(storage: &Storage) -> Self {
@@ -23,13 +49,91 @@ impl Changes {
             catalog_root: info.catalog_root,
             features: info.feature_flags & !1,
             heap_hints: BTreeMap::new(),
+            reclaim_hints: BTreeMap::new(),
+            freelist_root: 0,
+            freelist_head: None,
+            page_undo: Vec::new(),
+            undo_active: false,
         }
     }
+    #[inline]
+    pub fn set_page(&mut self, id: PageId, page: Arc<Page>) {
+        let prev = self.pages.insert(id, page);
+        if self.undo_active {
+            self.page_undo.push((id, prev));
+        }
+    }
+    #[inline]
+    pub fn remove_page(&mut self, id: PageId) {
+        let prev = self.pages.remove(&id);
+        if prev.is_some() && self.undo_active {
+            self.page_undo.push((id, prev));
+        }
+    }
+    pub fn begin_undo(&mut self) -> ChangesCheckpoint {
+        let had_undo = self.undo_active;
+        self.undo_active = true;
+        let undo_start = self.page_undo.len();
+        ChangesCheckpoint {
+            undo_start,
+            had_undo,
+            page_count: self.page_count,
+            catalog_root: self.catalog_root,
+            features: self.features,
+            freelist_root: self.freelist_root,
+            freelist_head: self.freelist_head.clone(),
+            heap_hints: self.heap_hints.clone(),
+            reclaim_hints: self.reclaim_hints.clone(),
+        }
+    }
+    pub fn commit_undo(&mut self, cp: &ChangesCheckpoint) {
+        if !cp.had_undo {
+            self.page_undo.clear();
+            self.undo_active = false;
+        }
+    }
+    pub fn rollback_undo(&mut self, cp: ChangesCheckpoint) {
+        while self.page_undo.len() > cp.undo_start {
+            if let Some((id, prev)) = self.page_undo.pop() {
+                match prev {
+                    Some(page) => {
+                        self.pages.insert(id, page);
+                    }
+                    None => {
+                        self.pages.remove(&id);
+                    }
+                }
+            }
+        }
+        if !cp.had_undo {
+            self.undo_active = false;
+        }
+        self.page_count = cp.page_count;
+        self.catalog_root = cp.catalog_root;
+        self.features = cp.features;
+        self.freelist_root = cp.freelist_root;
+        self.freelist_head = cp.freelist_head;
+        self.heap_hints = cp.heap_hints;
+        self.reclaim_hints = cp.reclaim_hints;
+    }
 }
-#[derive(Clone)]
 pub(crate) struct Pending {
     pub changes: Changes,
     pub catalog: Catalog,
+    pub staged: Option<TxStagedTable>,
+}
+impl Clone for Pending {
+    fn clone(&self) -> Self {
+        assert!(
+            self.staged.is_none(),
+            "staged analytics rows must be materialized before cloning pending"
+        );
+        Self {
+            changes: self.changes.clone(),
+            catalog: self.catalog.clone(),
+            staged: None,
+        }
+    }
 }
 
 pub(crate) struct View<'a> {
@@ -37,6 +141,19 @@ pub(crate) struct View<'a> {
     pub changes: &'a mut Changes,
     pub columns: &'a mut crate::column_cache::ColumnCache,
 }
+#[cfg(unix)]
+pub(crate) mod lookup;
+
+pub(crate) enum AnalyticsStage1 {
+    Covered(Arc<crate::ColumnBatch>),
+    PredicateOnly {
+        batch: Arc<crate::ColumnBatch>,
+        manifest: Option<opendb_column::ParsedSegmentManifest>,
+        chunk_cache: Option<opendb_column::Cmd3ChunkCache>,
+        cache_after_stage1: bool,
+    },
+}
+
 impl View<'_> {
     pub fn load_column(
         &mut self,
@@ -50,8 +167,309 @@ impl View<'_> {
         self.columns.insert(identity, batch.clone());
         Ok(batch)
     }
+    pub fn load_analytics_manifest(
+        &mut self,
+        table: &opendb_catalog::Table,
+    ) -> Result<Arc<opendb_column::AnalyticsManifest>> {
+        let Some(meta) = &table.analytics else {
+            return Ok(Arc::new(opendb_column::AnalyticsManifest::empty(table.id)));
+        };
+        let key = (table.id, table.revision, meta.manifest_root);
+        if let Some(cached) = self.columns.get_manifest(key) {
+            return Ok(cached);
+        }
+        let manifest = Arc::new(opendb_column::AnalyticsManifest::load(
+            self,
+            meta.manifest_root,
+            table.id,
+        )?);
+        self.columns.insert_manifest(key, manifest.clone());
+        Ok(manifest)
+    }
+    pub fn load_deletion_bits(
+        &mut self,
+        table: &opendb_catalog::Table,
+        seg_id: u64,
+        del_page: PageId,
+    ) -> Result<Arc<[u8]>> {
+        self.load_deletion_bits_by_id(table.id, table.revision, seg_id, del_page)
+    }
+    pub fn load_deletion_bits_by_id(
+        &mut self,
+        table_id: u64,
+        table_revision: u64,
+        seg_id: u64,
+        del_page: PageId,
+    ) -> Result<Arc<[u8]>> {
+        let key = (table_id, table_revision, del_page);
+        if let Some(cached) = self.columns.get_deletion_bits(key) {
+            return Ok(cached);
+        }
+        let page = self.read_point_page(del_page)?;
+        let del = opendb_column::DeletionBitmap::decode(&page, table_id, seg_id)?;
+        let bits: Arc<[u8]> = Arc::from(del.bits);
+        self.columns.insert_deletion_bits(key, bits.clone());
+        Ok(bits)
+    }
+    pub fn has_cached_analytics(
+        &self,
+        table_id: u64,
+        seg_id: u64,
+        retained: Option<&[bool]>,
+    ) -> bool {
+        let identity = (table_id, seg_id | opendb_column::COLD_RECORD_FLAG);
+        self.columns.covers(identity, retained.unwrap_or(&[]))
+    }
+    pub fn record_cold_point_lookup(&mut self, table_id: u64, seg_id: u64) -> bool {
+        let identity = (table_id, seg_id | opendb_column::COLD_RECORD_FLAG);
+        self.columns.should_promote_point_lookup(identity)
+    }
+    pub fn load_analytics_column(
+        &mut self,
+        table_id: u64,
+        seg_id: u64,
+        segment: crate::ColumnSegment,
+        retained: Option<&[bool]>,
+    ) -> Result<Arc<crate::ColumnBatch>> {
+        self.load_analytics_column_with_manifest_page(table_id, seg_id, segment, retained, None)
+    }
+    pub fn load_analytics_column_with_manifest_page(
+        &mut self,
+        table_id: u64,
+        seg_id: u64,
+        segment: crate::ColumnSegment,
+        retained: Option<&[bool]>,
+        manifest_page: Option<&Page>,
+    ) -> Result<Arc<crate::ColumnBatch>> {
+        let identity = (table_id, seg_id | opendb_column::COLD_RECORD_FLAG);
+        let req = retained.unwrap_or(&[]);
+        if let Some(cached) = self.columns.get(identity)? {
+            if cached.covers(req) {
+                return Ok(cached);
+            }
+            let missing = cached.missing_mask(req);
+            let delta = match manifest_page {
+                Some(page) => segment.load_projected_analytics_from_page(self, page, &missing)?,
+                None => segment.load_projected_analytics(self, &missing)?,
+            };
+            let merged = cached.merge_projected(&delta)?;
+            return self.columns.insert_analytics(identity, merged);
+        }
+        let batch = match (retained, manifest_page) {
+            (Some(mask), Some(page)) => {
+                segment.load_projected_analytics_from_page(self, page, mask)?
+            }
+            (None, Some(page)) => segment.load_projected_analytics_from_page(self, page, &[])?,
+            (Some(mask), None) => segment.load_projected_analytics(self, mask)?,
+            (None, None) => segment.load_projected_analytics(self, &[])?,
+        };
+        self.columns.insert_analytics(identity, batch)
+    }
+    pub fn load_analytics_column_stage1(
+        &mut self,
+        table_id: u64,
+        seg_id: u64,
+        segment: crate::ColumnSegment,
+        pred_mask: &[bool],
+        full_mask: Option<&[bool]>,
+    ) -> Result<AnalyticsStage1> {
+        self.load_analytics_column_stage1_with_page(
+            table_id, seg_id, segment, pred_mask, full_mask, None,
+        )
+    }
+    pub fn load_analytics_column_stage1_with_page(
+        &mut self,
+        table_id: u64,
+        seg_id: u64,
+        segment: crate::ColumnSegment,
+        pred_mask: &[bool],
+        full_mask: Option<&[bool]>,
+        manifest_page: Option<&Page>,
+    ) -> Result<AnalyticsStage1> {
+        let identity = (table_id, seg_id | opendb_column::COLD_RECORD_FLAG);
+        let full_req = full_mask.unwrap_or(&[]);
+        if let Some(cached) = self.columns.get(identity)? {
+            if cached.covers(full_req) {
+                return Ok(AnalyticsStage1::Covered(cached));
+            }
+            if cached.covers(pred_mask) {
+                return Ok(AnalyticsStage1::PredicateOnly {
+                    batch: cached,
+                    manifest: None,
+                    chunk_cache: None,
+                    cache_after_stage1: false,
+                });
+            }
+            let manifest = match manifest_page {
+                Some(page) => segment.parse_manifest_page(page)?,
+                None => segment.read_manifest(self)?,
+            };
+            let mut chunk_cache = match &manifest {
+                opendb_column::ParsedSegmentManifest::Cmd3(m) => {
+                    Some(opendb_column::Cmd3ChunkCache::new(m.chunk_count()))
+                }
+                opendb_column::ParsedSegmentManifest::Legacy => None,
+            };
+            let missing = cached.missing_mask(pred_mask);
+            let delta = segment.load_projected_analytics_cached(
+                self,
+                &manifest,
+                &missing,
+                chunk_cache.as_mut(),
+            )?;
+            let merged = Arc::new(cached.merge_projected(&delta)?);
+            return Ok(AnalyticsStage1::PredicateOnly {
+                batch: merged,
+                manifest: Some(manifest),
+                chunk_cache,
+                cache_after_stage1: true,
+            });
+        }
+        let manifest = match manifest_page {
+            Some(page) => segment.parse_manifest_page(page)?,
+            None => segment.read_manifest(self)?,
+        };
+        let mut chunk_cache = match &manifest {
+            opendb_column::ParsedSegmentManifest::Cmd3(m) => {
+                Some(opendb_column::Cmd3ChunkCache::new(m.chunk_count()))
+            }
+            opendb_column::ParsedSegmentManifest::Legacy => None,
+        };
+        let batch = Arc::new(segment.load_projected_analytics_cached(
+            self,
+            &manifest,
+            pred_mask,
+            chunk_cache.as_mut(),
+        )?);
+        Ok(AnalyticsStage1::PredicateOnly {
+            batch,
+            manifest: Some(manifest),
+            chunk_cache,
+            cache_after_stage1: true,
+        })
+    }
+    pub fn cache_analytics_batch(
+        &mut self,
+        table_id: u64,
+        seg_id: u64,
+        batch: &Arc<crate::ColumnBatch>,
+    ) {
+        let identity = (table_id, seg_id | opendb_column::COLD_RECORD_FLAG);
+        let _ = self
+            .columns
+            .insert_analytics(identity, batch.as_ref().clone());
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_analytics_column_stage2(
+        &mut self,
+        table_id: u64,
+        seg_id: u64,
+        segment: crate::ColumnSegment,
+        base: Arc<crate::ColumnBatch>,
+        full_mask: Option<&[bool]>,
+        manifest: Option<&opendb_column::ParsedSegmentManifest>,
+        chunk_cache: Option<&mut opendb_column::Cmd3ChunkCache>,
+        cache_after_stage1: bool,
+    ) -> Result<Arc<crate::ColumnBatch>> {
+        let identity = (table_id, seg_id | opendb_column::COLD_RECORD_FLAG);
+        let full_req = full_mask.unwrap_or(&[]);
+        if base.covers(full_req) {
+            if cache_after_stage1 {
+                return self
+                    .columns
+                    .insert_analytics(identity, base.as_ref().clone());
+            }
+            return Ok(base);
+        }
+        let missing = base.missing_mask(full_req);
+        let delta = match manifest {
+            Some(m) => segment.load_projected_analytics_cached(self, m, &missing, chunk_cache)?,
+            None => segment.load_projected_analytics(self, &missing)?,
+        };
+        let merged = base.merge_projected(&delta)?;
+        self.columns.insert_analytics(identity, merged)
+    }
     pub fn set_catalog_root(&mut self, root: PageId) {
         self.changes.catalog_root = root;
+    }
+    fn check_staged_page_limit(&self, already_staged: bool) -> Result<()> {
+        if !already_staged && self.changes.pages.len() >= MAX_STAGED_PAGES {
+            return Err(Error::Invalid(format!(
+                "transaction exceeds {MAX_STAGED_PAGES} staged pages"
+            )));
+        }
+        Ok(())
+    }
+
+    fn allocate_raw_page(&mut self) -> Result<PageId> {
+        self.check_staged_page_limit(false)?;
+        let id = self.changes.page_count;
+        let next = id
+            .checked_add(1)
+            .filter(|n| n.checked_mul(4096).is_some())
+            .ok_or_else(|| Error::Invalid("file size limit reached".into()))?;
+        self.changes
+            .set_page(id, Arc::new(Page::new(id, 0, vec![])?));
+        self.changes.page_count = next;
+        Ok(id)
+    }
+    fn ensure_freelist_head(&mut self) -> Result<()> {
+        if self.changes.freelist_head.is_none() && self.changes.freelist_root != 0 {
+            let page = self.read_page(self.changes.freelist_root)?;
+            self.changes.freelist_head = Some(crate::freelist::FreelistHead::decode(&page)?);
+        }
+        Ok(())
+    }
+    pub fn free_pages(&mut self, ids: &[PageId]) -> Result<()> {
+        for &id in ids {
+            self.check_id(id)?;
+            self.ensure_freelist_head()?;
+            match &mut self.changes.freelist_head {
+                None => {
+                    self.changes.freelist_root = id;
+                    self.changes.freelist_head = Some(crate::freelist::FreelistHead {
+                        page_id: id,
+                        next: 0,
+                        pages: Vec::new(),
+                        dirty: true,
+                    });
+                }
+                Some(head) if head.pages.len() >= crate::freelist::FREELIST_CAP => {
+                    let full = head.encode()?;
+                    let old_id = head.page_id;
+                    *head = crate::freelist::FreelistHead {
+                        page_id: id,
+                        next: old_id,
+                        pages: Vec::new(),
+                        dirty: true,
+                    };
+                    self.changes.freelist_root = id;
+                    self.changes.set_page(old_id, Arc::new(full));
+                }
+                Some(head) => {
+                    head.pages.push(id);
+                    head.dirty = true;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn flush_freelist(&mut self, catalog: &mut Catalog) -> Result<()> {
+        let dirty_page = if let Some(head) = self.changes.freelist_head.as_mut()
+            && head.dirty
+        {
+            head.dirty = false;
+            Some(head.encode()?)
+        } else {
+            None
+        };
+        if let Some(page) = dirty_page {
+            self.write_owned_page(page)?;
+        }
+        if self.changes.freelist_root != catalog.freelist_root() {
+            catalog.set_freelist_root(self, self.changes.freelist_root)?;
+        }
+        Ok(())
     }
     fn check_id(&self, id: PageId) -> Result<()> {
         if id < 2 || id >= self.changes.page_count {
@@ -62,12 +480,44 @@ impl View<'_> {
     }
 }
 impl PageStore for View<'_> {
+    fn verifies_page_checksums(&self) -> bool {
+        self.storage.verifies_page_checksums()
+    }
     fn read_scan_page(&mut self, id: PageId) -> Result<Page> {
         self.check_id(id)?;
         if let Some(page) = self.changes.pages.get(&id) {
             return Ok(page.as_ref().clone());
         }
         self.storage.read_scan_page(id)
+    }
+    fn read_pages_batch(&mut self, ids: &[PageId]) -> Result<Vec<Page>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &id in ids {
+            self.check_id(id)?;
+        }
+        if self.changes.pages.is_empty()
+            || ids.iter().all(|id| !self.changes.pages.contains_key(id))
+        {
+            return self.storage.read_pages_batch(ids);
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        let mut i = 0usize;
+        while i < ids.len() {
+            if let Some(page) = self.changes.pages.get(&ids[i]) {
+                out.push(page.as_ref().clone());
+                i += 1;
+            } else {
+                let start = i;
+                i += 1;
+                while i < ids.len() && !self.changes.pages.contains_key(&ids[i]) {
+                    i += 1;
+                }
+                out.extend(self.storage.read_pages_batch(&ids[start..i])?);
+            }
+        }
+        Ok(out)
     }
     fn with_page<R>(&mut self, id: PageId, visitor: impl FnOnce(&Page) -> Result<R>) -> Result<R> {
         self.check_id(id)?;
@@ -76,12 +526,51 @@ impl PageStore for View<'_> {
         }
         self.storage.with_page(id, visitor)
     }
-    fn read_page(&mut self, id: PageId) -> Result<Page> {
+    fn with_point_page<R>(
+        &mut self,
+        id: PageId,
+        visitor: impl FnOnce(u16, &[u8]) -> Result<R>,
+    ) -> Result<R> {
         self.check_id(id)?;
         if let Some(page) = self.changes.pages.get(&id) {
-            return Ok(page.as_ref().clone());
+            return visitor(page.kind, &page.payload);
         }
-        self.storage.read_page(id)
+        self.storage.with_point_page(id, |kind, payload| {
+            if kind == opendb_row::OVERFLOW_PAGE_KIND && self.changes.features & 128 == 0 {
+                return Err(Error::Corrupt(
+                    "overflow page without required file feature".into(),
+                ));
+            }
+            visitor(kind, payload)
+        })
+    }
+    fn read_point_page(&mut self, id: PageId) -> Result<Page> {
+        self.check_id(id)?;
+        let page = if let Some(page) = self.changes.pages.get(&id) {
+            page.as_ref().clone()
+        } else {
+            self.storage.read_point_page(id)?
+        };
+        if page.kind == opendb_row::OVERFLOW_PAGE_KIND && self.changes.features & 128 == 0 {
+            return Err(Error::Corrupt(
+                "overflow page without required file feature".into(),
+            ));
+        }
+        Ok(page)
+    }
+    fn read_page(&mut self, id: PageId) -> Result<Page> {
+        self.check_id(id)?;
+        let page = if let Some(page) = self.changes.pages.get(&id) {
+            page.as_ref().clone()
+        } else {
+            self.storage.read_page(id)?
+        };
+        if page.kind == opendb_row::OVERFLOW_PAGE_KIND && self.changes.features & 128 == 0 {
+            return Err(Error::Corrupt(
+                "overflow page without required file feature".into(),
+            ));
+        }
+        Ok(page)
     }
     fn write_page(&mut self, page: &Page) -> Result<()> {
         self.write_owned_page(page.clone())
@@ -91,52 +580,66 @@ impl PageStore for View<'_> {
         if page.payload.len() > MAX_PAYLOAD {
             return Err(Error::Invalid("oversized page payload".into()));
         }
-        // CAT3 carries table revisions and published analytical-snapshot metadata.
-        if page.kind == 2
-            && (page.payload.starts_with(b"CAT3")
-                || page.payload.starts_with(b"CAT4")
-                || page.payload.starts_with(b"CAT5"))
-        {
+        // CAT6 wraps the existing snapshot layout with a persisted heap cursor.
+        // CAT7 adds analytics tier and/or freelist metadata.
+        let catalog_version = if page.kind == 2 && page.payload.starts_with(b"CAT7") {
+            let flags = page.payload.get(29).copied().unwrap_or(0);
+            if flags & 1 != 0 {
+                self.changes.features |= 512;
+            }
+            if flags & 6 != 0 {
+                self.changes.features |= 1024;
+            }
+            page.payload.get(28).copied()
+        } else if page.kind == 2 && page.payload.starts_with(b"CAT6") {
+            self.changes.features |= 512;
+            page.payload.get(28).copied()
+        } else if page.kind == 2 && page.payload.starts_with(b"CAT") {
+            page.payload.get(3).copied()
+        } else {
+            None
+        };
+        if matches!(catalog_version, Some(b'3' | b'4' | b'5')) {
             self.changes.features |= 2;
         }
-        if page.kind == 2
-            && (page.payload.starts_with(b"CAT4") || page.payload.starts_with(b"CAT5"))
-        {
+        if matches!(catalog_version, Some(b'4' | b'5')) {
             self.changes.features |= 8;
         }
-        if page.kind == 2 && page.payload.starts_with(b"CAT5") {
+        if catalog_version == Some(b'5') {
             self.changes.features |= 16;
         }
-        // CMD2 requires the LZ4 column-segment reader, atomically with its pages.
-        if page.kind == 7 && page.payload.starts_with(b"CMD2") {
+        if page.kind == opendb_row::OVERFLOW_PAGE_KIND {
+            self.changes.features |= 128;
+        }
+        // CMD2/CMD3 require the LZ4 column-segment reader, atomically with their pages.
+        if page.kind == 7
+            && (page.payload.starts_with(b"CMD2") || page.payload.starts_with(b"CMD3"))
+        {
             self.changes.features |= 4;
         }
-        if !self.changes.pages.contains_key(&page.id)
-            && self.changes.pages.len() >= MAX_STAGED_PAGES
-        {
-            return Err(Error::Invalid(
-                "transaction exceeds 4096 staged pages".into(),
-            ));
-        }
-        self.changes.pages.insert(page.id, Arc::new(page));
+        self.check_staged_page_limit(self.changes.pages.contains_key(&page.id))?;
+        self.changes.set_page(page.id, Arc::new(page));
         Ok(())
     }
     fn allocate_page(&mut self) -> Result<PageId> {
-        if self.changes.pages.len() >= MAX_STAGED_PAGES {
-            return Err(Error::Invalid(
-                "transaction exceeds 4096 staged pages".into(),
-            ));
+        self.check_staged_page_limit(false)?;
+        self.ensure_freelist_head()?;
+        if let Some(head) = &mut self.changes.freelist_head {
+            let id = if let Some(id) = head.pages.pop() {
+                head.dirty = true;
+                id
+            } else {
+                let id = head.page_id;
+                let next = head.next;
+                self.changes.freelist_root = next;
+                self.changes.freelist_head = None;
+                id
+            };
+            self.changes
+                .set_page(id, Arc::new(Page::new(id, 0, vec![])?));
+            return Ok(id);
         }
-        let id = self.changes.page_count;
-        let next = id
-            .checked_add(1)
-            .filter(|n| n.checked_mul(4096).is_some())
-            .ok_or_else(|| Error::Invalid("file size limit reached".into()))?;
-        self.changes
-            .pages
-            .insert(id, Arc::new(Page::new(id, 0, vec![])?));
-        self.changes.page_count = next;
-        Ok(id)
+        self.allocate_raw_page()
     }
     fn sync(&mut self) -> Result<()> {
         Err(Error::Invalid(
@@ -154,7 +657,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut storage = Storage::create(&path, 64).unwrap();
         let mut changes = Changes::new(&storage);
-        let mut columns = crate::column_cache::ColumnCache::new(64 * 1024 * 1024);
+        let mut columns = crate::column_cache::ColumnCache::new(128 * 1024 * 1024);
         let mut view = View {
             storage: &mut storage,
             changes: &mut changes,

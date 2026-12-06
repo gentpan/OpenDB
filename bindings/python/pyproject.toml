@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opendb"
+version = "0.1.0a1"
+description = "Embedded HTAP SQL database combining transactional row storage with columnar analytics and Apache Arrow zero-copy export"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["database", "htap", "sql", "analytics", "parquet", "arrow", "embedded"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Database :: Database Engines/Servers",
+]
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=12.0.0"]
+pandas = ["pandas>=2.0.0", "pyarrow>=12.0.0"]
+polars = ["polars>=0.20.0", "pyarrow>=12.0.0"]
+
+[tool.setuptools.packages.find]
+include = ["opendb*"]
+
+[tool.setuptools.package-data]
+opendb = ["_native/*"]

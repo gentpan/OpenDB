@@ -382,12 +382,24 @@ fn null_or_not_and_extreme_bounds_never_prune_valid_rows() {
     let result = db
         .execute("SELECT id FROM events WHERE id<3 OR id>17 ORDER BY id", &[])
         .unwrap();
-    assert_eq!(result.access_path, Some(AccessPath::HeapScan));
+    assert_eq!(
+        result.access_path,
+        Some(AccessPath::PrimaryKeyRange {
+            lower: std::ops::Bound::Unbounded,
+            upper: std::ops::Bound::Unbounded
+        })
+    );
     assert_eq!(keys(result.rows), vec![i64::MIN, 0, 1, 2, 18, 19, i64::MAX]);
     let result = db
         .execute("SELECT id FROM events WHERE NOT(id>3) ORDER BY id", &[])
         .unwrap();
-    assert_eq!(result.access_path, Some(AccessPath::HeapScan));
+    assert_eq!(
+        result.access_path,
+        Some(AccessPath::PrimaryKeyRange {
+            lower: std::ops::Bound::Unbounded,
+            upper: std::ops::Bound::Unbounded
+        })
+    );
     assert_eq!(keys(result.rows), vec![i64::MIN, 0, 1, 2, 3]);
     let result = db
         .execute(

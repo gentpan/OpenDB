@@ -38,8 +38,14 @@ jobs:
         include:
           - runner: macos-15
             label: macos-arm64
+          - runner: macos-13
+            label: macos-x86_64
           - runner: ubuntu-24.04
             label: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            label: linux-arm64
+          - runner: windows-latest
+            label: windows-x86_64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -47,16 +53,27 @@ jobs:
           persist-credentials: false
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal
-      - name: Verify and build from the exported tree
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify, build, and package native artifacts
         shell: bash
         run: |
           python3 tools/package_source.py --output "$RUNNER_TEMP/source.zip"
-          unzip -q "$RUNNER_TEMP/source.zip" -d "$RUNNER_TEMP/source"
+          python3 -m zipfile -e "$RUNNER_TEMP/source.zip" "$RUNNER_TEMP/source"
           cd "$RUNNER_TEMP"/source/OpenDB-*
           cargo test --workspace --locked --offline
           cargo build --release --locked --offline -p opendb-cli -p opendb-ffi
           python3 tools/package_binary.py --output-dir "$GITHUB_WORKSPACE/dist"
-      - name: Test the packaged CLI and C SDK
+          python3 tools/build_wheel.py --build-dir target/release --output-dir "$GITHUB_WORKSPACE/dist" --verify
+          node bindings/node/build.cjs --prebuild
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -r bindings/node/prebuilds "$GITHUB_WORKSPACE/dist/node-prebuilds-${{ matrix.label }}"
+      - name: Test the packaged CLI and C SDK (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           unzip -q dist/OpenDB-*.zip -d "$RUNNER_TEMP/sdk"
@@ -69,5 +86,7 @@ jobs:
           name: opendb-${{ matrix.label }}
           path: |
             dist/*.zip
+            dist/*.whl
             dist/*.sha256
+            dist/node-prebuilds-*
           if-no-files-found: error

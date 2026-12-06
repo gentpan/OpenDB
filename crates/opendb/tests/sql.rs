@@ -320,26 +320,9 @@ fn unsupported_syntax_is_rejected_without_silent_semantic_loss() {
     for sql in [
         "CREATE TEMP TABLE temp(id INT)",
         "CREATE TABLE v(id VARCHAR(2))",
-        "CREATE TABLE x(id INT DEFAULT 1)",
-        "CREATE TABLE x(id INT UNIQUE)",
-        "CREATE TABLE x(id INT CHECK(id>0))",
-        "CREATE TABLE x(a INT,b INT,PRIMARY KEY(a,b))",
-        "SELECT DISTINCT country FROM events",
-        "SELECT id+1 FROM events",
-        "SELECT * FROM events AS e",
-        "SELECT * FROM events JOIN events b ON events.id=b.id",
-        "SELECT COUNT(*) FILTER(WHERE id>0) FROM events",
-        "SELECT COUNT(*) OVER() FROM events",
-        "SELECT COUNT(*) FROM events HAVING COUNT(*)>0",
-        "SELECT * FROM events UNION SELECT * FROM events",
-        "WITH x AS(SELECT * FROM events) SELECT * FROM x",
-        "SELECT * FROM events WHERE id IN (1,2)",
+        "SELECT * FROM events TABLESAMPLE BERNOULLI(10)",
         "SELECT * FROM events ORDER BY id WITH FILL",
         "SELECT * FROM events FOR UPDATE",
-        "INSERT INTO events VALUES(5,'US',1) ON CONFLICT DO NOTHING",
-        "INSERT INTO events VALUES(5,'US',1) RETURNING id",
-        "UPDATE events SET metric=metric+1",
-        "DELETE FROM events RETURNING id",
         "BEGIN ISOLATION LEVEL SERIALIZABLE",
         "COMMIT AND CHAIN",
         "ROLLBACK TO SAVEPOINT a",
@@ -551,7 +534,7 @@ fn prepared_syntax_is_connection_independent_and_errors_are_rebound() {
         .prepare("INSERT INTO events(id,country) VALUES(?, '?literal') -- ? comment")
         .unwrap();
     assert_eq!(literal.parameter_count(), 1);
-    assert!(db.prepare("SELECT DISTINCT country FROM events").is_err());
+    assert!(db.prepare("SELECT DISTINCT country FROM events").is_ok());
     assert!(
         db.prepare("SELECT * FROM events; DELETE FROM events")
             .is_err()
@@ -942,4 +925,49 @@ fn borrowed_prepared_values_preserve_statement_savepoints_rollback_and_owned_sto
         vec![vec![Value::Integer(10)], vec![Value::Integer(11)]]
     );
     db.close().unwrap();
+}
+
+#[test]
+fn native_mutations_freeze_index_targets_and_stream_broad_ranges() {
+    let f = Fixture::new();
+    let mut db = setup(&f);
+    let update = db
+        .prepare("UPDATE events SET id=42 WHERE id IN (?,?,?,NULL)")
+        .unwrap();
+    assert_eq!(
+        db.execute_prepared(
+            &update,
+            &[Value::Integer(1), Value::Integer(42), Value::Integer(1)]
+        )
+        .unwrap()
+        .affected_rows,
+        1
+    );
+    assert_eq!(
+        db.execute("DELETE FROM events WHERE id>=40 AND id<45", &[])
+            .unwrap()
+            .affected_rows,
+        1
+    );
+    let tiny = opendb::QueryOptions {
+        memory_budget: 1,
+        max_buffered_rows: 1,
+    };
+    assert_eq!(
+        db.execute_with_options(
+            "UPDATE events SET metric=0 WHERE id BETWEEN 2 AND 4",
+            &[],
+            tiny
+        )
+        .unwrap()
+        .affected_rows,
+        3
+    );
+    assert_eq!(
+        db.execute("SELECT count(*) FROM events WHERE metric=0", &[])
+            .unwrap()
+            .rows,
+        vec![vec![Value::Integer(3)]]
+    );
+    db.check().unwrap();
 }

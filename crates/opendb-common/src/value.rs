@@ -55,13 +55,19 @@ pub fn put_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn encode_record(values: &[Value]) -> Result<Vec<u8>> {
-    encode_fields(values.iter())
+    encode_fields(values.iter().map(RecordValue::from))
 }
 /// Encodes borrowed fields without cloning owned text/blob values.
 pub fn encode_record_refs(values: &[&Value]) -> Result<Vec<u8>> {
+    encode_fields(values.iter().copied().map(RecordValue::from))
+}
+/// Encodes borrowed FFI/SQL record values directly without heap-allocated `Value`s.
+pub fn encode_record_values(values: &[RecordValue<'_>]) -> Result<Vec<u8>> {
     encode_fields(values.iter().copied())
 }
-fn encode_fields<'a>(values: impl ExactSizeIterator<Item = &'a Value> + Clone) -> Result<Vec<u8>> {
+fn encode_fields<'a>(
+    values: impl ExactSizeIterator<Item = RecordValue<'a>> + Clone,
+) -> Result<Vec<u8>> {
     if values.len() > 256 {
         return Err(Error::Invalid("maximum 256 columns".into()));
     }
@@ -69,15 +75,15 @@ fn encode_fields<'a>(values: impl ExactSizeIterator<Item = &'a Value> + Clone) -
     let mut capacity = 6usize + count;
     for value in values.clone() {
         let payload = match value {
-            Value::Null => 0,
-            Value::Integer(_) | Value::Float(_) => 8,
-            Value::Boolean(_) => 1,
-            Value::Text(value) => {
+            RecordValue::Null => 0,
+            RecordValue::Integer(_) | RecordValue::Float(_) => 8,
+            RecordValue::Boolean(_) => 1,
+            RecordValue::Text(value) => {
                 u32::try_from(value.len())
                     .map_err(|_| Error::Invalid("value exceeds u32 length".into()))?;
                 4 + value.len()
             }
-            Value::Blob(value) => {
+            RecordValue::Blob(value) => {
                 u32::try_from(value.len())
                     .map_err(|_| Error::Invalid("value exceeds u32 length".into()))?;
                 4 + value.len()
@@ -93,12 +99,12 @@ fn encode_fields<'a>(values: impl ExactSizeIterator<Item = &'a Value> + Clone) -
     for value in values {
         bytes.push(value.data_type().map_or(0, |t| t as u8));
         match value {
-            Value::Null => {}
-            Value::Integer(v) => bytes.extend_from_slice(&v.to_le_bytes()),
-            Value::Boolean(v) => bytes.push(u8::from(*v)),
-            Value::Float(v) => bytes.extend_from_slice(&v.to_le_bytes()),
-            Value::Text(v) => put_bytes(&mut bytes, v.as_bytes())?,
-            Value::Blob(v) => put_bytes(&mut bytes, v)?,
+            RecordValue::Null => {}
+            RecordValue::Integer(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            RecordValue::Boolean(v) => bytes.push(u8::from(v)),
+            RecordValue::Float(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            RecordValue::Text(v) => put_bytes(&mut bytes, v.as_bytes())?,
+            RecordValue::Blob(v) => put_bytes(&mut bytes, v)?,
         }
     }
     Ok(bytes)
@@ -234,6 +240,10 @@ impl<'a> Decoder<'a> {
     #[inline]
     pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
+    }
+    #[inline]
+    pub fn remaining(&self) -> &'a [u8] {
+        &self.bytes[self.offset..]
     }
     #[inline]
     pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -392,5 +402,31 @@ mod tests {
         assert!(decode_record(b"ROW1\x01\x00\x02\x02").is_err());
         assert!(decode_record(b"ROW1\x01\x00\x04\xff\xff\xff\xff").is_err());
         assert!(decode_record(b"ROW1\xff\xff").is_err());
+    }
+    #[test]
+    fn encode_record_values_matches_encode_record_byte_for_byte() {
+        let blob = [0u8, 1, 2, 255];
+        let owned = vec![
+            Value::Null,
+            Value::Integer(-42),
+            Value::Boolean(false),
+            Value::Boolean(true),
+            Value::Float(3.5),
+            Value::Text("host_0".into()),
+            Value::Blob(blob.to_vec()),
+        ];
+        let borrowed: Vec<RecordValue<'_>> = vec![
+            RecordValue::Null,
+            RecordValue::Integer(-42),
+            RecordValue::Boolean(false),
+            RecordValue::Boolean(true),
+            RecordValue::Float(3.5),
+            RecordValue::Text("host_0"),
+            RecordValue::Blob(&blob),
+        ];
+        assert_eq!(
+            encode_record(&owned).unwrap(),
+            encode_record_values(&borrowed).unwrap()
+        );
     }
 }

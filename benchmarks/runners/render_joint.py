@@ -41,10 +41,10 @@ def main():
     args = p.parse_args()
     if args.output.exists():
         p.error('choose a new report path')
-    lines = ['# CAT5 覆盖层验证与三引擎联合读写对比（2026-11-13）', '',
+    lines = ['# 原生 SQL 三引擎联合读写对照', '',
              '所有正式表格均为三轮样本的中位数；查询数值为各轮样本P50的中位数。'
              'OpenDB-column表示显式列前缀＋CAT5更新覆盖层＋最新Heap尾部，列段本身不会随写入更新。', '',
-             '本轮为百万行关卡；未验证300万/1000万行、实际并发或生产可用性。'
+             '本报告只覆盖下表实际行数；没有验证未列出的规模、实际并发或生产可用性。'
              '单句柄交替读写，不是并发HTAP。基础事件模型未包含完整访客/会话产品负载，不能据此宣称产品联合目标达标。', '']
     gates = []
     for path in args.inputs:
@@ -53,7 +53,7 @@ def main():
         config = data['configuration']
         assert config['trials'] >= 3
         lines += [f'## 每语句{config["statement_rows"]}行：初始写入与静态读取', '',
-                  f'原始样本：[{path.name}]({path.name})。相同五列数据、SQL、主键、1000行/提交；所有结果逐值校验。', '',
+                  f'原始样本：[{path.name}]({path.name})。相同五列数据、SQL、主键、{config["batch"]}行/提交；所有结果逐值校验。', '',
                   '| 初始行数 | 引擎/路径 | 写入+检查点+关闭 s | 分组 ms | DISTINCT ms | 趋势 ms | Top-10 ms | 主文件 MiB |',
                   '| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |']
         for row in data['summary']:
@@ -78,7 +78,7 @@ def main():
                     continue
                 lines += ['', f'## {rows}行起始：{"追加＋每批已提交热点更新" if updates else "仅追加"}', '',
                     f'{config["mixed_steps"]}批×{config["batch"]}行；每批提交后执行点查和四项分析。列路径每3批显式维护，'
-                    f'共{config["mixed_steps"] // 3}个周期，维护前尾部最多3000行。初始快照完整转换成本计入列路径。', '',
+                    f'共{config["mixed_steps"] // 3}个周期，维护前尾部最多{3 * config["batch"]}行。初始快照完整转换成本计入列路径。', '',
                     '| 路径 | 写入 s | 维护 s | 初始快照 s | 周期含维护/最终落盘 s | 分组 ms | DISTINCT ms | 趋势 ms | Top-10 ms |',
                     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
                 for variant in VARIANTS:
@@ -125,10 +125,10 @@ def main():
                 lines += ['', '门槛单元格表示通过轮数/总轮数；每轮查询门槛以该轮P50判断，P95/P99为描述性样本统计，不能作为SLO承诺。']
         lines += ['', '复现命令：', '', '```sh', shlex.join(data['reproduction_command']), '```', '']
     lines += ['## 持久性、资源与结论边界', '',
-        '- OpenDB保持WAL提交ACK前sync_all和4 MiB阈值检查点。macOS Rust路径使用F_FULLFSYNC；SQLite使用WAL、synchronous=FULL、fullfsync=ON、checkpoint_fullfsync=ON、禁用自动检查点。DuckDB v2.0.0保留默认WAL、fsync_mode=STANDARD（标准fsync）；原生反汇编还存在独立的fcntl(fd,51)完整同步分支，本轮未启用。因此DuckDB与OpenDB并非相同OS同步策略，三库I/O协议不同，差距不能全部归因于内核效率。',
+        '- OpenDB保持WAL提交ACK前sync_all和32 MiB阈值检查点。macOS Rust路径使用F_FULLFSYNC；SQLite使用WAL、synchronous=FULL、fullfsync=ON、checkpoint_fullfsync=ON、禁用自动检查点。DuckDB v2.0.0保留默认WAL、fsync_mode=STANDARD（标准fsync）；原生反汇编还存在独立的fcntl(fd,51)完整同步分支，本轮未启用。因此DuckDB与OpenDB并非相同OS同步策略，三库I/O协议不同，差距不能全部归因于内核效率。',
         '- DuckDB threads=1、memory_limit=1GB；SQLite缓存64 MiB；OpenDB原始页缓存64页、解码缓存计费64 MiB。没有统一进程RSS上限。单线程客户端相同；OS缓存未清空，读前正确性预检会预热，不是冷缓存测试。',
         '- 不移除异常值，使用真实原生库；源码/库/客户端摘要和环境在原始JSON中，测量期间没有构建或正确性工作负载。Heap与列路径分别列出，列构建/维护和文件增长全部保留。',
-        '- 容量耗尽可正确回退Heap，但这种回退不代表维持列分析性能；本热点性能组每周期只覆盖一个热点行，不是4096项满载性能测试。旧段未回收；无后台转换、MVCC或并发读者。',
+        '- 容量耗尽可正确回退Heap，但这种回退不代表维持列分析性能；本热点性能组每周期只覆盖一个热点行，不是4096项满载性能测试。旧段未回收；本负载没有后台转换或实际并发读者，不能据此判断引擎的并发能力。',
         '- 除上述固定负载外不能外推。分析门槛若失败，写入速度不能补偿；所有门槛必须由同一构建在同一持续更新状态中同时通过。', '']
     args.output.write_text('\n'.join(lines))
     args.output.with_suffix('.gates.json').write_text(json.dumps(gates, indent=2) + '\n')

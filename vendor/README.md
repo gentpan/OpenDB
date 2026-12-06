@@ -25,3 +25,7 @@ cargo test --workspace --locked --offline
 列段压缩另固定了官方 lz4_flex 的 Git tree，见 [来源清单](lz4_flex/provenance.json)。
 其原始文件与离线安全 block-only 构建由 `python3 tests/compatibility/check_lz4_vendor.py` 独立校验。
 当前不提供 LZ4 Frame 或 Zstd；这不改变 sqlparser/log 两个依赖的既有校验清单。
+
+## Registry dependencies for native JSON/time-zone functions
+
+`registry/` contains the Cargo.lock versions of serde_json, chrono, chrono-tz and their dependency graph, copied using `cargo vendor --locked --offline --versioned-dirs vendor/registry`. `registry/inventory.json` records package checksums and license declarations. Their `.cargo-checksum.json` files are retained; Cargo verifies files against those checksums during local-source builds. These are Rust JSON/time-zone libraries, not SQL execution backends.

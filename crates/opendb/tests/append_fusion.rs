@@ -247,14 +247,16 @@ fn corrupted_watermarks_with_valid_page_crc_are_rejected_before_queries() {
         db.close().unwrap();
         let mut file = fs::read(&f.0).unwrap();
         let offset = catalog as usize * 4096;
-        assert_eq!(&file[offset + 32..offset + 36], b"CAT5");
+        assert_eq!(&file[offset + 32..offset + 36], b"CAT6");
+        assert_eq!(file[offset + 32 + 28], b'5');
         let page = &mut file[offset..offset + 4096];
+        let base = 32 + 9; // CAT6 adds its inner version and heap cursor.
         match damage {
-            "early" => page[32 + 64..32 + 72].copy_from_slice(&root.to_le_bytes()),
-            "slot" => page[32 + 72..32 + 74].copy_from_slice(&u16::MAX.to_le_bytes()),
-            "reserved" => page[32 + 74] = 1,
-            "count" => page[32 + 76..32 + 84].copy_from_slice(&1001u64.to_le_bytes()),
-            "outside" => page[32 + 64..32 + 72].copy_from_slice(&u64::MAX.to_le_bytes()),
+            "early" => page[base + 64..base + 72].copy_from_slice(&root.to_le_bytes()),
+            "slot" => page[base + 72..base + 74].copy_from_slice(&u16::MAX.to_le_bytes()),
+            "reserved" => page[base + 74] = 1,
+            "count" => page[base + 76..base + 84].copy_from_slice(&1001u64.to_le_bytes()),
+            "outside" => page[base + 64..base + 72].copy_from_slice(&u64::MAX.to_le_bytes()),
             _ => unreachable!(),
         }
         page[28..32].fill(0);

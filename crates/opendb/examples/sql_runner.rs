@@ -9,6 +9,12 @@ fn json(value: &Value) -> String {
     match value {
         Value::Null => "null".into(),
         Value::Integer(v) => v.to_string(),
+        Value::Float(v) if v.is_finite() => format!("{v:?}"),
+        Value::Boolean(v) => v.to_string(),
+        Value::Blob(v) => format!(
+            "{{\"blob\":\"{}\"}}",
+            v.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ),
         Value::Text(v) => {
             let mut out = String::from("\"");
             for c in v.chars() {
@@ -22,7 +28,7 @@ fn json(value: &Value) -> String {
             out.push('"');
             out
         }
-        _ => panic!("differential fixture expects text/integer/null only"),
+        Value::Float(_) => panic!("nonfinite differential result"),
     }
 }
 fn collect_stream(mut stream: QueryStream<'_>) -> Result<StatementResult> {

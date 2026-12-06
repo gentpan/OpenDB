@@ -2,7 +2,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 use napi_sys::*;
 use opendb::{
-    CancellationToken, Database, Error, PreparedStatement, StatementResult, StreamOptions, Value,
+    CancellationToken, Database, Error, OpenOptions, PreparedStatement, StatementResult,
+    StreamOptions, Value,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -14,6 +15,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 type R<T> = Result<T, Failure>;
@@ -152,6 +154,128 @@ unsafe fn reject_shared(env: napi_env, v: napi_value) -> R<()> {
     Ok(())
 }
 
+unsafe fn byte_vec(env: napi_env, v: napi_value) -> R<Option<Vec<u8>>> {
+    let mut yes = false;
+    check(unsafe { napi_is_buffer(env, v, &mut yes) })?;
+    if yes {
+        unsafe {
+            reject_shared(env, v)?;
+        }
+        let mut data = ptr::null_mut();
+        let mut len = 0;
+        check(unsafe { napi_get_buffer_info(env, v, &mut data, &mut len) })?;
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec()
+        };
+        return Ok(Some(bytes));
+    }
+    check(unsafe { napi_is_typedarray(env, v, &mut yes) })?;
+    if yes {
+        unsafe {
+            reject_shared(env, v)?;
+        }
+        let mut t = 0;
+        let mut len = 0;
+        let mut data = ptr::null_mut();
+        let mut backing = ptr::null_mut();
+        let mut offset = 0;
+        check(unsafe {
+            napi_get_typedarray_info(
+                env,
+                v,
+                &mut t,
+                &mut len,
+                &mut data,
+                &mut backing,
+                &mut offset,
+            )
+        })?;
+        if t != TypedarrayType::uint8_array {
+            return Err(invalid("blob must be Buffer or Uint8Array"));
+        }
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec()
+        };
+        return Ok(Some(bytes));
+    }
+    Ok(None)
+}
+
+unsafe fn opt_u64(env: napi_env, obj: napi_value, key: &str) -> R<Option<u64>> {
+    let prop = unsafe { get(env, obj, key)? };
+    let k = unsafe { kind(env, prop)? };
+    if matches!(k, ValueType::napi_undefined | ValueType::napi_null) {
+        return Ok(None);
+    }
+    if k != ValueType::napi_number {
+        return Err(invalid(&format!("{key} must be a non-negative integer")));
+    }
+    let mut n = 0.0;
+    check(unsafe { napi_get_value_double(env, prop, &mut n) })?;
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > 9007199254740991.0 {
+        return Err(invalid(&format!(
+            "{key} must be a safe non-negative integer"
+        )));
+    }
+    Ok(Some(n as u64))
+}
+
+unsafe fn open_options(env: napi_env, v: napi_value) -> R<OpenOptions> {
+    if unsafe { kind(env, v)? } != ValueType::napi_object {
+        return Err(invalid("options must be an object"));
+    }
+    let mut is_arr = false;
+    check(unsafe { napi_is_array(env, v, &mut is_arr) })?;
+    if is_arr {
+        return Err(invalid("options must be a plain object"));
+    }
+    let mut out = OpenOptions::default();
+    let pass_val = unsafe { get(env, v, "passphrase")? };
+    let pass_kind = unsafe { kind(env, pass_val)? };
+    let mut has_pass = false;
+    if !matches!(pass_kind, ValueType::napi_undefined | ValueType::napi_null) {
+        out = out.passphrase(unsafe { string(env, pass_val)? });
+        has_pass = true;
+    }
+    let key_val = unsafe { get(env, v, "rawKey")? };
+    let key_kind = unsafe { kind(env, key_val)? };
+    if !matches!(key_kind, ValueType::napi_undefined | ValueType::napi_null) {
+        if has_pass {
+            return Err(invalid("specify at most one of passphrase or rawKey"));
+        }
+        if key_kind != ValueType::napi_object {
+            return Err(invalid("rawKey must be a 32-byte Buffer or Uint8Array"));
+        }
+        let mut bytes = unsafe { byte_vec(env, key_val)? }
+            .ok_or_else(|| invalid("rawKey must be a 32-byte Buffer or Uint8Array"))?;
+        if bytes.len() != 32 {
+            bytes.fill(0);
+            return Err(invalid("rawKey must be exactly 32 bytes"));
+        }
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(&bytes);
+        bytes.fill(0);
+        out = out.encryption_key(raw);
+        raw.fill(0);
+    }
+    if let Some(ms) = unsafe { opt_u64(env, v, "busyTimeoutMs")? }.filter(|&n| n > 0) {
+        out = out.busy_timeout(Duration::from_millis(ms));
+    }
+    if let Some(pages) = unsafe { opt_u64(env, v, "cachePages")? }.filter(|&n| n > 0) {
+        let pages = usize::try_from(pages).map_err(|_| invalid("cachePages overflow"))?;
+        out = out.cache_pages(pages);
+    }
+    if let Some(bytes) = unsafe { opt_u64(env, v, "columnCacheBytes")? }.filter(|&n| n > 0) {
+        let bytes = usize::try_from(bytes).map_err(|_| invalid("columnCacheBytes overflow"))?;
+        out = out.column_cache_bytes(bytes);
+    }
+    Ok(out)
+}
+
 unsafe fn value(env: napi_env, v: napi_value) -> R<Value> {
     match unsafe { kind(env, v)? } {
         ValueType::napi_null => Ok(Value::Null),
@@ -188,51 +312,7 @@ unsafe fn value(env: napi_env, v: napi_value) -> R<Value> {
         }
         ValueType::napi_string => Ok(Value::Text(unsafe { string(env, v)? })),
         ValueType::napi_object => {
-            let mut yes = false;
-            check(unsafe { napi_is_buffer(env, v, &mut yes) })?;
-            if yes {
-                unsafe {
-                    reject_shared(env, v)?;
-                }
-                let mut data = ptr::null_mut();
-                let mut len = 0;
-                check(unsafe { napi_get_buffer_info(env, v, &mut data, &mut len) })?;
-                let bytes = if len == 0 {
-                    Vec::new()
-                } else {
-                    unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec()
-                };
-                return Ok(Value::Blob(bytes));
-            }
-            check(unsafe { napi_is_typedarray(env, v, &mut yes) })?;
-            if yes {
-                unsafe {
-                    reject_shared(env, v)?;
-                }
-                let mut t = 0;
-                let mut len = 0;
-                let mut data = ptr::null_mut();
-                let mut backing = ptr::null_mut();
-                let mut offset = 0;
-                check(unsafe {
-                    napi_get_typedarray_info(
-                        env,
-                        v,
-                        &mut t,
-                        &mut len,
-                        &mut data,
-                        &mut backing,
-                        &mut offset,
-                    )
-                })?;
-                if t != TypedarrayType::uint8_array {
-                    return Err(invalid("blob must be Buffer or Uint8Array"));
-                }
-                let bytes = if len == 0 {
-                    Vec::new()
-                } else {
-                    unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec()
-                };
+            if let Some(bytes) = unsafe { byte_vec(env, v)? } {
                 return Ok(Value::Blob(bytes));
             }
             let marker = unsafe { get(env, v, "type")? };
@@ -420,8 +500,8 @@ unsafe fn dispatch(env: napi_env, info: napi_callback_info) -> R<napi_value> {
     })?;
     let op = data as usize;
     let expected = match op {
-        0 | 1 | 2 | 5 | 7 | 9 | 10 => 1,
-        3 | 6 => 3,
+        0 | 1 | 2 | 5 | 7 | 9 | 10 | 15 | 16 | 17 => 1,
+        3 | 6 | 14 | 18 => 3,
         4 | 8 | 13 => 2,
         11 => 4,
         12 => 0,
@@ -433,10 +513,21 @@ unsafe fn dispatch(env: napi_env, info: napi_callback_info) -> R<napi_value> {
     match op {
         0 | 1 => {
             let path = unsafe { string(env, argv[0])? };
-            let db = if op == 0 {
-                Database::create(path)
+            let maybe_opts = if count >= 2 {
+                let k = unsafe { kind(env, argv[1])? };
+                if matches!(k, ValueType::napi_undefined | ValueType::napi_null) {
+                    None
+                } else {
+                    Some(unsafe { open_options(env, argv[1])? })
+                }
             } else {
-                Database::open(path)
+                None
+            };
+            let db = match (op, maybe_opts) {
+                (0, Some(opts)) => Database::create_with_options(path, opts),
+                (_, Some(opts)) => Database::open_with_options(path, opts),
+                (0, None) => Database::create(path),
+                (_, None) => Database::open(path),
             }?;
             unsafe {
                 wrap(
@@ -631,6 +722,86 @@ unsafe fn dispatch(env: napi_env, info: napi_callback_info) -> R<napi_value> {
             with_db(handle, |db| db.backup(&destination))?;
             unsafe { js_bool(env, true) }
         }
+        14 => {
+            let action = unsafe { string(env, argv[1])? };
+            let name = unsafe { string(env, argv[2])? };
+            let handle = unsafe { unwrap::<Db>(env, argv[0], &DB_TAG)? };
+            with_db(handle, |db| match action.as_str() {
+                "savepoint" => db.savepoint(&name),
+                "release" => db.release_savepoint(&name),
+                "rollbackTo" => db.rollback_to_savepoint(&name),
+                _ => Err(Error::Invalid("unknown savepoint action".into())),
+            })?;
+            unsafe { js_bool(env, true) }
+        }
+        15 => {
+            let handle = unsafe { unwrap::<Db>(env, argv[0], &DB_TAG)? };
+            let pages = with_db(handle, |db| db.check())?;
+            unsafe { js_u64(env, pages) }
+        }
+        16 => {
+            let handle = unsafe { unwrap::<Db>(env, argv[0], &DB_TAG)? };
+            let inf = with_db(handle, |db| Ok(db.info()))?;
+            let out = unsafe { object(env)? };
+            let mut abi = ptr::null_mut();
+            let mut fmt = ptr::null_mut();
+            let mut ps = ptr::null_mut();
+            check(unsafe { napi_create_uint32(env, 0, &mut abi) })?;
+            check(unsafe { napi_create_uint32(env, inf.format_version, &mut fmt) })?;
+            check(unsafe { napi_create_uint32(env, inf.page_size as u32, &mut ps) })?;
+            let mut hex = String::with_capacity(32);
+            for b in inf.uuid {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            unsafe {
+                set(env, out, "abiVersion", abi)?;
+                set(env, out, "formatVersion", fmt)?;
+                set(env, out, "pageSize", ps)?;
+                set(env, out, "pageCount", js_u64(env, inf.page_count)?)?;
+                set(env, out, "catalogRoot", js_u64(env, inf.catalog_root)?)?;
+                set(env, out, "generation", js_u64(env, inf.generation)?)?;
+                set(env, out, "uuid", js_string(env, &hex)?)?;
+            }
+            Ok(out)
+        }
+        17 => {
+            let handle = unsafe { unwrap::<Db>(env, argv[0], &DB_TAG)? };
+            let snap = with_db(handle, |db| db.read_snapshot())?;
+            unsafe {
+                wrap(
+                    env,
+                    Db {
+                        value: RefCell::new(Some(snap)),
+                        poisoned: Cell::new(false),
+                    },
+                    &DB_TAG,
+                    Some(finalize_db),
+                )
+            }
+        }
+        18 => {
+            let sql = unsafe { string(env, argv[1])? };
+            let parameters = unsafe { params(env, argv[2])? };
+            let handle = unsafe { unwrap::<Db>(env, argv[0], &DB_TAG)? };
+            let r = with_db(handle, |db| db.describe_sql(&sql, &parameters))?;
+            let columns = unsafe { array(env, r.columns.len())? };
+            for (i, c) in r.columns.iter().enumerate() {
+                let v = unsafe { object(env)? };
+                unsafe {
+                    set(env, v, "name", js_string(env, &c.name)?)?;
+                    set(
+                        env,
+                        v,
+                        "type",
+                        js_string(env, &format!("{:?}", c.data_type))?,
+                    )?;
+                    set(env, v, "nullable", js_bool(env, c.nullable)?)?;
+                    check(napi_set_element(env, columns, i as u32, v))?;
+                }
+            }
+            Ok(columns)
+        }
         _ => unreachable!(),
     }
 }
@@ -686,6 +857,11 @@ pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_va
             "query",
             "createToken",
             "backup",
+            "savepoint",
+            "check",
+            "info",
+            "readSnapshot",
+            "describe",
         ]
         .iter()
         .enumerate()

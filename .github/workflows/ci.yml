@@ -17,6 +17,8 @@ jobs:
             toolchain: stable
           - os: macos-latest
             toolchain: stable
+          - os: windows-latest
+            toolchain: stable
           - os: ubuntu-latest
             toolchain: '1.89.0'
     runs-on: ${{ matrix.os }}
@@ -39,10 +41,12 @@ jobs:
       - name: Release build
         run: cargo +${{ matrix.toolchain }} build --workspace --release --locked --offline
       - name: Analytics correctness against SQLite
+        if: runner.os != 'Windows'
         run: |
           cargo +${{ matrix.toolchain }} build -p opendb --example analytics --locked --offline
           python3 tests/differential/sqlite_analytics.py
       - name: SQL text correctness against SQLite
+        if: runner.os != 'Windows'
         run: |
           cargo +${{ matrix.toolchain }} build -p opendb --example sql_runner --locked --offline
           python3 tests/differential/sqlite_sql.py
@@ -52,24 +56,80 @@ jobs:
           python3 tests/differential/sqlite_sql.py --stream --spill
           python3 tests/differential/sqlite_sql.py --prepared --stream --spill
       - name: Stateful SQL mutations against SQLite
+        if: runner.os != 'Windows'
         run: python3 tests/differential/sqlite_stateful.py --seeds 20261112 --rounds 8
       - name: CLI SQL and JSON
         run: |
           cargo +${{ matrix.toolchain }} build -p opendb-cli --locked --offline
           python3 tests/cli/check_cli.py
+      - name: CLI SQLite/MySQL/PG/DuckDB migration, lifecycle and PGWire server
+        if: runner.os != 'Windows'
+        run: |
+          python3 tests/cli/check_sqlite_migrate.py
+          python3 tests/cli/check_mysql_pg_migrate.py
+          python3 tests/cli/check_duckdb_export.py
+          python3 tests/cli/check_p3_lifecycle.py
+          python3 tests/cli/check_pgwire.py
       - name: C ABI integration
+        if: runner.os != 'Windows'
         run: |
           cargo +${{ matrix.toolchain }} build -p opendb-ffi --locked --offline
           python3 tests/ffi/check_c_abi.py
       - name: Random process crash recovery
+        if: runner.os != 'Windows'
         run: |
           cargo +${{ matrix.toolchain }} build -p opendb --example crash_workload --locked --offline
           python3 tests/recovery/random_crash.py --rounds 12 --seed 20261111
+
+  python-sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ['3.9', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build FFI library
+        run: cargo +stable build --release --locked --offline -p opendb-ffi
+      - name: Test Python SDK and Arrow PyCapsules
+        env:
+          PYTHONPATH: bindings/python
+        run: python -m unittest discover -s tests/bindings -p "test_python*.py" -v
+      - name: Verify Wheel packaging
+        run: python tools/build_wheel.py --build-dir target/release --output-dir dist --verify
+
+  go-sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build FFI library
+        run: cargo +stable build --release --locked --offline -p opendb-ffi
+      - name: Vet and test Go database/sql driver
+        run: |
+          cd bindings/go
+          go vet ./...
+          go test -v ./...
+
   node-sdk:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: ['22', '24']
     runs-on: ${{ matrix.os }}
     steps:

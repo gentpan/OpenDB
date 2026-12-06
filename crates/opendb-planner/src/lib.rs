@@ -30,7 +30,11 @@ pub enum AggregateExpr {
     CountStar,
     Count(String),
     CountDistinct(String),
+    CountDistinctNonemptyText { primary: String, fallback: String },
     SumInteger(String),
+    Min(String),
+    Max(String),
+    Average(String),
 }
 #[derive(Clone, Debug)]
 pub enum SelectItem {
@@ -100,6 +104,9 @@ pub struct OutputColumn {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccessPath {
+    /// Materialized native relational execution; each source chooses its own access path.
+    Relational,
+    SecondaryIndex(String),
     HeapScan,
     PrimaryKeyLookup(i64),
     PrimaryKeyRange {
@@ -107,6 +114,10 @@ pub enum AccessPath {
         upper: Bound<i64>,
     },
     ColumnSnapshot {
+        root: u64,
+        revision: u64,
+    },
+    Analytics {
         root: u64,
         revision: u64,
     },
@@ -128,7 +139,23 @@ pub struct BoundOrder {
     pub nulls_first: bool,
 }
 #[derive(Clone, Debug)]
+pub struct SecondaryAccess {
+    pub single_key: Option<i64>,
+    pub name: String,
+    pub prefixes: Table,
+    pub entries: Table,
+    pub tree: u64,
+    pub prefix: Vec<u8>,
+    pub columns: Vec<usize>,
+    pub ordered: bool,
+    pub lower: Bound<i64>,
+    pub upper: Bound<i64>,
+    pub partial: Option<Predicate>,
+}
+#[derive(Clone, Debug)]
 pub struct BoundQuery {
+    pub nonempty_text: Vec<(usize, usize)>,
+    pub secondary: Option<SecondaryAccess>,
     pub table: Table,
     pub columns: Vec<OutputColumn>,
     pub projection: Projection,
@@ -140,6 +167,17 @@ pub struct BoundQuery {
 }
 
 fn column(table: &Table, name: &str) -> Result<usize> {
+    let name = if let Some(qualified) = name.strip_prefix('\0') {
+        let Some((qualifier, column)) = qualified.split_once('\0') else {
+            return Err(Error::Invalid("qualified column encoding".into()));
+        };
+        if qualifier != table.schema.name {
+            return Err(Error::Invalid("unknown column qualifier".into()));
+        };
+        column
+    } else {
+        name
+    };
     table
         .schema
         .columns
@@ -147,6 +185,17 @@ fn column(table: &Table, name: &str) -> Result<usize> {
         .position(|c| c.name == name)
         .ok_or_else(|| Error::Invalid(format!("unknown column {name}")))
 }
+fn display_column(name: &str) -> String {
+    name.rsplit('\0').next().unwrap_or(name).into()
+}
+fn visible_reference(name: &str) -> String {
+    if let Some(q) = name.strip_prefix('\0') {
+        q.replace('\0', ".")
+    } else {
+        name.into()
+    }
+}
+
 fn bind_filter(
     table: &Table,
     expression: &Filter,
@@ -270,6 +319,7 @@ pub fn bind(table: &Table, query: &Query, parameters: &[Value]) -> Result<BoundQ
     let mut columns = Vec::new();
     let mut row_projection = Vec::new();
     let mut aggregates = Vec::new();
+    let mut nonempty_text = Vec::new();
     let mut output = Vec::new();
     for item in select {
         match item {
@@ -277,7 +327,7 @@ pub fn bind(table: &Table, query: &Query, parameters: &[Value]) -> Result<BoundQ
                 let index = column(table, &name)?;
                 let schema = &table.schema.columns[index];
                 columns.push(OutputColumn {
-                    name: alias.unwrap_or(name),
+                    name: alias.unwrap_or_else(|| display_column(&name)),
                     data_type: schema.data_type,
                     nullable: schema.nullable,
                 });
@@ -290,22 +340,48 @@ pub fn bind(table: &Table, query: &Query, parameters: &[Value]) -> Result<BoundQ
                 }
             }
             SelectItem::Aggregate { expression, alias } => {
+                let minimum = matches!(&expression, AggregateExpr::Min(_));
                 let (spec, default_name, nullable) = match expression {
                     AggregateExpr::CountStar => (Aggregate::CountStar, "COUNT(*)".into(), false),
                     AggregateExpr::Count(name) => (
                         Aggregate::Count {
                             column: column(table, &name)?,
                         },
-                        format!("COUNT({name})"),
+                        format!("COUNT({})", visible_reference(&name)),
                         false,
                     ),
                     AggregateExpr::CountDistinct(name) => (
                         Aggregate::CountDistinct {
                             column: column(table, &name)?,
                         },
-                        format!("COUNT(DISTINCT {name})"),
+                        format!("COUNT(DISTINCT {})", visible_reference(&name)),
                         false,
                     ),
+                    AggregateExpr::CountDistinctNonemptyText { primary, fallback } => {
+                        let a = column(table, &primary)?;
+                        let b = column(table, &fallback)?;
+                        if table.schema.columns[a].data_type != DataType::Text
+                            || table.schema.columns[b].data_type != DataType::Text
+                        {
+                            return Err(Error::Unsupported(
+                                "nonempty text normalization requires text columns".into(),
+                            ));
+                        }
+                        let index = table.schema.columns.len() + nonempty_text.len();
+                        if index >= 256 {
+                            return Err(Error::Unsupported("computed column width".into()));
+                        }
+                        nonempty_text.push((a, b));
+                        (
+                            Aggregate::CountDistinct { column: index },
+                            format!(
+                                "COUNT(DISTINCT COALESCE(NULLIF({}, ''), {}))",
+                                visible_reference(&primary),
+                                visible_reference(&fallback)
+                            ),
+                            false,
+                        )
+                    }
                     AggregateExpr::SumInteger(name) => {
                         let index = column(table, &name)?;
                         if table.schema.columns[index].data_type != DataType::Integer {
@@ -315,14 +391,51 @@ pub fn bind(table: &Table, query: &Query, parameters: &[Value]) -> Result<BoundQ
                         }
                         (
                             Aggregate::SumInteger { column: index },
-                            format!("SUM({name})"),
+                            format!("SUM({})", visible_reference(&name)),
+                            true,
+                        )
+                    }
+                    AggregateExpr::Min(name) | AggregateExpr::Max(name) => {
+                        let index = column(table, &name)?;
+                        (
+                            if minimum {
+                                Aggregate::Min { column: index }
+                            } else {
+                                Aggregate::Max { column: index }
+                            },
+                            format!(
+                                "{}({})",
+                                if minimum { "MIN" } else { "MAX" },
+                                visible_reference(&name)
+                            ),
+                            true,
+                        )
+                    }
+                    AggregateExpr::Average(name) => {
+                        let index = column(table, &name)?;
+                        if !matches!(
+                            table.schema.columns[index].data_type,
+                            DataType::Integer | DataType::Float
+                        ) {
+                            return Err(Error::Invalid("AVG requires numeric input".into()));
+                        }
+                        (
+                            Aggregate::Average { column: index },
+                            format!("AVG({})", visible_reference(&name)),
                             true,
                         )
                     }
                 };
+                let data_type = match &spec {
+                    Aggregate::Min { column } | Aggregate::Max { column } => {
+                        table.schema.columns[*column].data_type
+                    }
+                    Aggregate::Average { .. } => DataType::Float,
+                    _ => DataType::Integer,
+                };
                 columns.push(OutputColumn {
                     name: alias.unwrap_or(default_name),
-                    data_type: DataType::Integer,
+                    data_type,
                     nullable,
                 });
                 output.push(keys.len() + aggregates.len());
@@ -352,11 +465,17 @@ pub fn bind(table: &Table, query: &Query, parameters: &[Value]) -> Result<BoundQ
             OutputRef::Index(_) => {
                 return Err(Error::Invalid("ORDER BY output index out of range".into()));
             }
-            OutputRef::Name(name) => {
+            OutputRef::Name(encoded) => {
+                let name = if encoded.starts_with('\0') {
+                    column(table, encoded)?;
+                    display_column(encoded)
+                } else {
+                    encoded.clone()
+                };
                 let indices: Vec<_> = columns
                     .iter()
                     .enumerate()
-                    .filter(|(_, c)| c.name == *name)
+                    .filter(|(_, c)| c.name == name)
                     .map(|(i, _)| i)
                     .collect();
                 if indices.len() != 1 {
@@ -384,15 +503,24 @@ pub fn bind(table: &Table, query: &Query, parameters: &[Value]) -> Result<BoundQ
         access_path,
         AccessPath::HeapScan | AccessPath::PrimaryKeyRange { .. }
     ) && !narrow_primary_key_range(&access_path)
-        && let Some(snapshot) = &table.column_snapshot
-        && snapshot.usable_at(table.revision)
     {
-        access_path = AccessPath::ColumnSnapshot {
-            root: snapshot.root,
-            revision: snapshot.revision,
-        };
+        if let Some(analytics) = &table.analytics {
+            access_path = AccessPath::Analytics {
+                root: analytics.manifest_root,
+                revision: table.revision,
+            };
+        } else if let Some(snapshot) = &table.column_snapshot
+            && snapshot.usable_at(table.revision)
+        {
+            access_path = AccessPath::ColumnSnapshot {
+                root: snapshot.root,
+                revision: snapshot.revision,
+            };
+        }
     }
     Ok(BoundQuery {
+        nonempty_text,
+        secondary: None,
         table: table.clone(),
         columns,
         projection,
@@ -404,7 +532,7 @@ pub fn bind(table: &Table, query: &Query, parameters: &[Value]) -> Result<BoundQ
     })
 }
 
-fn narrow_primary_key_range(path: &AccessPath) -> bool {
+pub fn narrow_primary_key_range(path: &AccessPath) -> bool {
     let AccessPath::PrimaryKeyRange { lower, upper } = path else {
         return false;
     };
@@ -551,6 +679,18 @@ fn access_path(predicate: Option<&Predicate>, primary_key: Option<usize>) -> Acc
     }
 }
 
+impl BoundQuery {
+    pub fn input_types(&self) -> Vec<DataType> {
+        self.table
+            .schema
+            .columns
+            .iter()
+            .map(|c| c.data_type)
+            .chain(self.nonempty_text.iter().map(|_| DataType::Text))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,6 +720,8 @@ mod tests {
             }),
             revision: 0,
             column_snapshot: None,
+            append_hint: None,
+            analytics: None,
         }
     }
     #[test]

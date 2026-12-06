@@ -47,7 +47,8 @@ def main():
         assert sorted(p.name for p in pathlib.Path(folder).iterdir()) == ["sql.odb"]
         data = path.read_bytes()
         assert data[:4096] == data[4096:8192], "latest metadata copies must match after close"
-        assert struct.unpack_from("<Q", data, 32)[0] == 3, "CAT3 required feature flag missing"
+        flags = struct.unpack_from("<Q", data, 32)[0]
+        assert flags == 0x203, f"expected CAT3 + persisted heap cursor feature flags (0x203), got {flags:#x}"
         backup = pathlib.Path(folder) / "backup.odb"
         assert call("backup", str(backup)).strip() == "OK: backup completed"
         assert json.loads(call("sql", "SELECT name,blob,id FROM users WHERE id=1", database=backup)) == actual

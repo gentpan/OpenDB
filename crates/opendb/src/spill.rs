@@ -757,12 +757,26 @@ pub(crate) fn sort_plan(
         plan.order.clone(),
         token,
     );
+    opendb_executor::validate_predicate(&plan.input_types(), plan.predicate.as_ref())?;
     let mut source = Source::new(plan, view)?;
     match &plan.projection {
         Projection::Rows(columns) => {
-            while let Some(batch) = source.next_batch(view, &plan.table)? {
+            while let Some((batch, deleted, selection)) =
+                source.next_batch_with_selection(view, &plan.table)?
+            {
                 token.check()?;
-                for row in opendb_executor::filter(&batch, plan.predicate.as_ref())? {
+                let rows = match selection {
+                    crate::query::BatchSelection::Selected(sel) => sel,
+                    crate::query::BatchSelection::PredicateSatisfied => {
+                        opendb_executor::filter_excluding(&batch, None, deleted.as_deref())?
+                    }
+                    crate::query::BatchSelection::Unfiltered => opendb_executor::filter_excluding(
+                        &batch,
+                        plan.predicate.as_ref(),
+                        deleted.as_deref(),
+                    )?,
+                };
+                for row in rows {
                     sorter.push(
                         columns
                             .iter()

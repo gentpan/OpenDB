@@ -263,6 +263,83 @@ pub(crate) fn prepare_change(
     Ok(Some(meta))
 }
 
+pub(crate) fn prepare_delete_batch(
+    store: &mut impl PageStore,
+    table: &Table,
+    deleted: &[(RecordId, i64)],
+) -> Result<Option<PublishedOverlay>> {
+    let Some(snapshot) = table
+        .column_snapshot
+        .as_ref()
+        .filter(|snapshot| snapshot.usable_at(table.revision))
+    else {
+        return Ok(None);
+    };
+    let Some(mut meta) = snapshot.overlay else {
+        return Ok(None);
+    };
+    let boundary = snapshot
+        .boundary
+        .ok_or_else(|| Error::Corrupt("overlay boundary absent".into()))?;
+    let mut existing = HashSet::new();
+    let mut existing_records = HashSet::new();
+    if meta.anchor != 0 && deleted.iter().any(|(id, _)| in_prefix(*id, boundary)) {
+        let mut cursor = (BTree {
+            anchor: meta.anchor,
+        })
+        .range_cursor(Bound::Unbounded, Bound::Unbounded);
+        let mut observed = 0u32;
+        loop {
+            let entries = cursor.next_batch(store, 2048)?;
+            if entries.is_empty() {
+                break;
+            }
+            observed = observed
+                .checked_add(entries.len() as u32)
+                .filter(|n| *n <= meta.count)
+                .ok_or_else(|| Error::Corrupt("overlay exceeds catalog count".into()))?;
+            for (key, record) in entries {
+                existing.insert((key, record));
+                existing_records.insert(record);
+            }
+        }
+        if observed != meta.count {
+            return Err(Error::Corrupt("overlay omits catalog count".into()));
+        }
+    }
+    let mut to_insert = Vec::new();
+    for &(id, old_key) in deleted {
+        if !in_prefix(id, boundary) {
+            meta.tail_rows = meta
+                .tail_rows
+                .checked_sub(1)
+                .ok_or_else(|| Error::Corrupt("tail deletion underflow".into()))?;
+            continue;
+        }
+        if existing.contains(&(old_key, id)) || existing_records.contains(&id) {
+            continue;
+        }
+        if meta.count == MAX_OVERLAY_ROWS {
+            return Ok(None);
+        }
+        existing.insert((old_key, id));
+        existing_records.insert(id);
+        to_insert.push((old_key, id));
+        meta.count += 1;
+    }
+    if !to_insert.is_empty() {
+        if meta.anchor == 0 {
+            meta.anchor = BTree::create(store)?.anchor;
+        }
+        to_insert.sort_unstable_by_key(|(key, _)| *key);
+        (BTree {
+            anchor: meta.anchor,
+        })
+        .insert_batch(store, &to_insert)?;
+    }
+    Ok(Some(meta))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

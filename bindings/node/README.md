@@ -1,10 +1,10 @@
-# OpenDB Node.js SDK (experimental)
+# OpenDB Node.js SDK
 
 This addon calls OpenDB's own Rust database engine directly in process. The native
 boundary uses the official `napi-rs/napi-rs` project's `napi-sys` 3.4.1, Node-API 8,
-and small handwritten Rust glue. It does not start a database server or a CLI.
-The high level `napi`/`napi-derive` layer can be adopted later without changing the
-engine. This source release is not a published npm package or a prebuilt binary.
+and handwritten Rust glue. It does not start a database server or a CLI.
+
+Supports `:memory:`, `createIfMissing`, savepoints, `readSnapshot`, `pluck`/`raw`/`iterate`, `transactionFn`, ChaCha20-Poly1305 page encryption (`passphrase` or 32-byte `rawKey`), `busyTimeoutMs`, Zero-ETL Parquet/CSV/JSON queries, and Okapi BM25 FTS.
 
 ## Build and test
 
@@ -35,8 +35,8 @@ and transaction rejection without discarding staged changes.
 ## Synchronous API
 
 ```js
-const { Database, float } = require('./bindings/node');
-const db = Database.create('app.odb'); // fails if the database already exists
+const { Database, AsyncDatabase, float } = require('./bindings/node');
+const db = Database.create('app.odb', { passphrase: 'secret', busyTimeoutMs: 500 });
 db.exec('CREATE TABLE users(id BIGINT PRIMARY KEY, name TEXT, score DOUBLE PRECISION)');
 const insert = db.prepare('INSERT INTO users VALUES (?, ?, ?)');
 insert.run(9007199254740993n, 'Peter', float(1));

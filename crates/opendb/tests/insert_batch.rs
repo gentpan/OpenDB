@@ -148,3 +148,116 @@ fn unmapped_sql_batch_type_error_preserves_prior_transaction_and_revision() {
     );
     db.check().unwrap();
 }
+
+#[test]
+fn persisted_insertion_cursor_survives_reopen_rollback_and_targets_reclaimed_space() {
+    let f = Fixture::new();
+    let mut db = setup(&f);
+    let values = (0..40)
+        .map(|i| {
+            vec![
+                Value::Integer(i),
+                Value::Text("x".repeat(1800 + (i as usize % 7) * 11)),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let ids = db.insert_batch("events", &values).unwrap();
+    let saved = db.tables().next().unwrap().append_hint;
+    assert_eq!(saved, Some(ids.last().unwrap().page));
+    assert_ne!(saved, Some(ids[0].page));
+    assert_ne!(db.info().feature_flags & 512, 0);
+    db.close().unwrap();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(db.tables().next().unwrap().append_hint, saved);
+    db.begin().unwrap();
+    db.insert_batch("events", &rows(100, 200)).unwrap();
+    db.rollback().unwrap();
+    assert_eq!(db.tables().next().unwrap().append_hint, saved);
+    db.update("events", ids[0], &values[0]).unwrap();
+    assert_eq!(db.tables().next().unwrap().append_hint, saved);
+    db.delete("events", ids[0]).unwrap();
+    assert_eq!(db.tables().next().unwrap().append_hint, Some(ids[0].page));
+    db.close().unwrap();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(db.tables().next().unwrap().append_hint, Some(ids[0].page));
+    let replacement = db.insert("events", &values[0]).unwrap();
+    assert_eq!(replacement.page, ids[0].page);
+    assert_ne!(replacement.generation, ids[0].generation);
+    db.check().unwrap();
+}
+
+#[test]
+fn tail_delete_and_shrink_keep_first_reclaimed_page_across_rollback_and_reopen() {
+    let f = Fixture::new();
+    let mut db = setup(&f);
+    let values = (0..1000)
+        .map(|i| vec![Value::Integer(i), Value::Text("x".repeat(1800))])
+        .collect::<Vec<_>>();
+    let ids = db.insert_batch("events", &values).unwrap();
+    let hint = |db: &Database| {
+        db.tables()
+            .find(|t| t.schema.name == "events")
+            .unwrap()
+            .append_hint
+    };
+    let original = hint(&db);
+    db.begin().unwrap();
+    for id in &ids[980..] {
+        assert!(db.delete("events", *id).unwrap());
+    }
+    assert_eq!(hint(&db), Some(ids[980].page));
+    db.rollback().unwrap();
+    assert_eq!(hint(&db), original);
+    db.begin().unwrap();
+    for id in &ids[980..] {
+        assert!(db.delete("events", *id).unwrap());
+    }
+    db.commit().unwrap();
+    db.close().unwrap();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(hint(&db), Some(ids[980].page));
+    let row = db
+        .insert(
+            "events",
+            &[Value::Integer(1001), Value::Text("y".repeat(1800))],
+        )
+        .unwrap();
+    assert_eq!(row.page, ids[980].page);
+    assert_ne!(row.generation, ids[980].generation);
+    db.begin().unwrap();
+    db.update(
+        "events",
+        ids[400],
+        &[Value::Integer(400), Value::Text("short".into())],
+    )
+    .unwrap();
+    db.update(
+        "events",
+        ids[600],
+        &[Value::Integer(600), Value::Text("short".into())],
+    )
+    .unwrap();
+    assert_eq!(hint(&db), Some(ids[400].page));
+    db.rollback().unwrap();
+    assert_eq!(hint(&db), Some(row.page));
+    db.begin().unwrap();
+    db.update(
+        "events",
+        ids[400],
+        &[Value::Integer(400), Value::Text("short".into())],
+    )
+    .unwrap();
+    db.commit().unwrap();
+    db.close().unwrap();
+    let mut db = Database::open(&f.0).unwrap();
+    assert_eq!(hint(&db), Some(ids[400].page));
+    let replacement = db
+        .insert(
+            "events",
+            &[Value::Integer(1002), Value::Text("z".repeat(1600))],
+        )
+        .unwrap();
+    assert_eq!(replacement.page, ids[400].page);
+    assert_eq!(db.scan("events").unwrap().len(), 982);
+    db.check().unwrap();
+}

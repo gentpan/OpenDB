@@ -198,7 +198,7 @@ fn invalid_parent_insufficient_merge_memory_and_default_hash_budget_return_error
     let mut options = f.options();
     options.spill.as_mut().unwrap().directory = file.clone();
     let mut stream = db
-        .stream_sql("SELECT id FROM events ORDER BY id", &[], options)
+        .stream_sql("SELECT id FROM events ORDER BY id DESC", &[], options)
         .unwrap();
     assert!(matches!(stream.next_batch(), Err(Error::Io(_))));
     drop(stream);

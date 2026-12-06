@@ -58,11 +58,12 @@ def validate(exes,helper,folder):
   conversion=None
   if engine=='OpenDB':
    conversion=json.loads(common.run([helper,db],timeout=600));col,ccmd=call(exe,'verify',db,n);assert [x['rows'] for x in col[:-1]]==expected
-   cmix,_=call(exe,'mixed-column',db,n,steps=6)
-   for j in range(6):
-    key=40*((j*131)%(n//40))+2;ref.execute('UPDATE events SET duration_ms=? WHERE id=?',((j*997+1234)%60000,key));ref.executemany('INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?)',[event(i) for i in range(n+j*1000,n+(j+1)*1000)])
-   colrec,_=call(exe,'verify-history',db,n,steps=6);assert [x['rows'] for x in colrec[:-1]]==reference()
-   ref.execute('DELETE FROM events WHERE id>=?',(n,));ref.executemany('UPDATE events SET duration_ms=? WHERE id=?',[(r[9],r[0]) for r in rows])
+   if conversion.get('access_path')!='analytics':
+    cmix,_=call(exe,'mixed-column',db,n,steps=6)
+    for j in range(6):
+     key=40*((j*131)%(n//40))+2;ref.execute('UPDATE events SET duration_ms=? WHERE id=?',((j*997+1234)%60000,key));ref.executemany('INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?)',[event(i) for i in range(n+j*1000,n+(j+1)*1000)])
+    colrec,_=call(exe,'verify-history',db,n,steps=6);assert [x['rows'] for x in colrec[:-1]]==reference()
+    ref.execute('DELETE FROM events WHERE id>=?',(n,));ref.executemany('UPDATE events SET duration_ms=? WHERE id=?',[(r[9],r[0]) for r in rows])
   evidence.append(dict(engine=engine,fixture_rows_checked=n+4000,commands=[cmd,wcmd,rcmd,mcmd,hcmd],write=write,mixed=mixed,conversion=conversion,passed=True))
  ref.close();return dict(kind='independent Python formulas + Python SQLite SQL reference vs all three native engines',results=evidence,core_modified=False)
 def sync_audit(folder,metadata):
@@ -118,6 +119,8 @@ def main():
      elapsed=time.monotonic()-start;assert common.digest(db)==before_hash,'failed conversion changed durable heap'
      audited,acmd=call(exe,'verify',db,a.rows);assert audited[-1]['global_uv']==report['initial_cardinalities']['visitors']
      report['trials'].append(dict(trial=trial,variant='OpenDB-column',status='conversion_failed',error=str(error),attempt_wall_seconds=elapsed,file_bytes=db.stat().st_size,heap_unchanged=True,audit_command=acmd));save(a.output,report);continue
+    if converted.get('access_path')=='analytics':
+     report['trials'].append(dict(trial=trial,variant='OpenDB-column',status='ok',mode='auto_analytics',conversion=converted,note='unified Analytics tier active; manual refresh_column_snapshot superseded',commands=[[str(helper),str(db)]]));save(a.output,report);continue
     colread,ccmd=call(exe,'read',db,a.rows,repeats=a.repeats);clone=folder/f'{trial}-OpenDB-column-mixed.db';shutil.copyfile(db,clone);colmix,cmcmd=call(exe,'mixed-column',clone,a.rows,steps=a.steps)
     assert colmix[-1]['global_uv']==report['final_cardinalities']['visitors']
     report['trials'].append(dict(trial=trial,variant='OpenDB-column',status='ok',conversion=converted,read=colread[-1],mixed=colmix[-1],commands=[[str(helper),str(db)],ccmd,cmcmd]));save(a.output,report)

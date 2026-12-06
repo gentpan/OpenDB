@@ -263,7 +263,7 @@ fn checksummed_unknown_format_is_rejected_without_fallback() {
 fn unknown_required_features_are_rejected_without_older_header_fallback() {
     let f = Fixture::new();
     drop(Storage::create(&f.0, 0).unwrap());
-    f.rewrite_header(1, 32, &32u64.to_le_bytes());
+    f.rewrite_header(1, 32, &(1u64 << 63).to_le_bytes());
     assert!(matches!(Storage::open(&f.0, 0), Err(Error::Unsupported(_))));
 }
 
@@ -432,4 +432,90 @@ fn retained_wal_over_four_mib_recovers_and_corrupt_early_commit_fails_before_rep
     let mut reopened = Storage::open(&good.0, 0).unwrap();
     assert_eq!(reopened.info().generation, generation + 12);
     assert_eq!(reopened.read_page(129).unwrap().payload, vec![11; 2000]);
+}
+
+#[test]
+fn sql_schema_feature_survives_reopen_and_cannot_be_downgraded() {
+    let f = Fixture::new();
+    let mut db = Storage::create(&f.0, 0).unwrap();
+    let pages = std::collections::BTreeMap::new();
+    db.commit_pages_with_features(&pages, 2, 0, 32).unwrap();
+    assert!(db.commit_pages_with_features(&pages, 2, 0, 0).is_err());
+    db.checkpoint().unwrap();
+    drop(db);
+    let mut db = Storage::open(&f.0, 0).unwrap();
+    assert_eq!(db.info().feature_flags, 32);
+    db.checkpoint().unwrap();
+}
+
+#[test]
+fn streaming_checkpoint_over_four_mib_wal_merges_latest_pages_and_reopens() {
+    use std::collections::BTreeMap;
+    let f = Fixture::new();
+    let mut db = Storage::create(&f.0, 0).unwrap();
+    let generation = db.info().generation;
+    for value in 0..14u8 {
+        let pages = (2..130)
+            .map(|id| (id, Page::new(id, 9, vec![value; 2000]).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        db.commit_pages(&pages, 130, 0).unwrap();
+    }
+    let wal_path = format!("{}-wal", f.0.display());
+    assert!(fs::metadata(&wal_path).unwrap().len() > 4 * 1024 * 1024);
+    db.checkpoint().unwrap();
+    assert!(!fs::exists(&wal_path).unwrap());
+    drop(db);
+
+    let mut reopened = Storage::open(&f.0, 0).unwrap();
+    assert_eq!(reopened.info().generation, generation + 14);
+    for id in 2..130 {
+        assert_eq!(reopened.read_page(id).unwrap().payload, vec![13; 2000]);
+    }
+}
+
+#[test]
+fn read_pages_batch_coalesces_contiguous_runs_respects_wal_and_detects_corruption() {
+    use std::collections::BTreeMap;
+    use std::io::{Seek, SeekFrom, Write};
+    let f = Fixture::new();
+    let mut db = Storage::create(&f.0, 16).unwrap();
+    let pages = (2..30)
+        .map(|id| (id, Page::new(id, 6, vec![id as u8; 512]).unwrap()))
+        .collect::<BTreeMap<_, _>>();
+    db.commit_pages(&pages, 30, 0).unwrap();
+    db.checkpoint().unwrap();
+
+    // Update a middle page in the live WAL while earlier/later pages remain only on disk.
+    let mut wal_patch = BTreeMap::new();
+    wal_patch.insert(10, Page::new(10, 6, vec![99u8; 512]).unwrap());
+    db.commit_pages(&wal_patch, 30, 0).unwrap();
+
+    let req: Vec<u64> = (2..26).collect();
+    let got = db.read_pages_batch(&req).unwrap();
+    assert_eq!(got.len(), req.len());
+    for (idx, page) in got.iter().enumerate() {
+        let id = req[idx];
+        let expected = if id == 10 { 99u8 } else { id as u8 };
+        assert_eq!(page.id, id);
+        assert_eq!(page.payload, vec![expected; 512]);
+    }
+    // Kind 6 is not raw-cached; sequential read_pages_batch must not pollute cache.
+    db.checkpoint().unwrap();
+    drop(db);
+
+    // Corrupt page 15 on disk and confirm batch read detects the checksum error.
+    {
+        let mut raw = fs::OpenOptions::new().write(true).open(&f.0).unwrap();
+        raw.seek(SeekFrom::Start(15 * PAGE_SIZE as u64 + 64))
+            .unwrap();
+        raw.write_all(&[0xff]).unwrap();
+    }
+    let mut reopened = Storage::open(&f.0, 16).unwrap();
+    assert!(
+        reopened
+            .read_pages_batch(&(2..26).collect::<Vec<_>>())
+            .is_err()
+    );
+    assert!(reopened.read_pages_batch(&[1, 2]).is_err());
+    assert!(reopened.read_pages_batch(&[]).unwrap().is_empty());
 }

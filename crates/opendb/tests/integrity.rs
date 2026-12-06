@@ -120,3 +120,59 @@ fn streaming_bijection_rejects_missing_extra_wrong_and_duplicate_heap_keys() {
     db.rollback().unwrap();
     db.check().unwrap();
 }
+
+#[test]
+fn persisted_cursor_valid_crc_corruption_and_missing_feature_are_rejected() {
+    for damage in ["reserved", "outside", "owner", "unreachable", "feature"] {
+        let f = Fixture::new();
+        let mut db = Database::create(&f.0).unwrap();
+        db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY)", &[])
+            .unwrap();
+        let table = db.tables().next().unwrap().clone();
+        let orphan = db.allocate_page().unwrap();
+        db.write_page(
+            &opendb_row::SlottedPage::new(table.id)
+                .encode(orphan)
+                .unwrap(),
+        )
+        .unwrap();
+        db.execute("INSERT INTO items VALUES(1)", &[]).unwrap();
+        let root = db.info().catalog_root;
+        let page_count = db.info().page_count;
+        db.close().unwrap();
+        let mut bytes = fs::read(&f.0).unwrap();
+        if damage == "feature" {
+            for offset in [0, 4096] {
+                let page = &mut bytes[offset..offset + 4096];
+                let flags = u64::from_le_bytes(page[32..40].try_into().unwrap());
+                page[32..40].copy_from_slice(&(flags & !512).to_le_bytes());
+                page[4092..].fill(0);
+                let crc = opendb_common::crc32c(page);
+                page[4092..].copy_from_slice(&crc.to_le_bytes());
+            }
+        } else {
+            let offset = root as usize * 4096;
+            let page = &mut bytes[offset..offset + 4096];
+            assert_eq!(&page[32..36], b"CAT6");
+            let hint = match damage {
+                "reserved" => 1,
+                "outside" => page_count,
+                "owner" => root,
+                "unreachable" => orphan,
+                _ => unreachable!(),
+            };
+            page[32 + 29..32 + 37].copy_from_slice(&hint.to_le_bytes());
+            page[28..32].fill(0);
+            let crc = opendb_common::crc32c(page);
+            page[28..32].copy_from_slice(&crc.to_le_bytes());
+        }
+        fs::write(&f.0, bytes).unwrap();
+        match Database::open(&f.0) {
+            Ok(mut db) => {
+                assert_eq!(damage, "unreachable");
+                assert!(matches!(db.check(), Err(Error::Corrupt(_))));
+            }
+            Err(_) => assert_ne!(damage, "unreachable"),
+        }
+    }
+}

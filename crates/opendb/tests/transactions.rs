@@ -385,3 +385,189 @@ fn child_exit() {
     }
     std::process::exit(0);
 }
+
+#[test]
+fn undo_log_statement_rollback_in_tx_preserves_prior_inserts_and_table_append_state() {
+    let f = Fixture::new();
+    let mut db = Database::create(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY NOT NULL, tag TEXT NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    let stmt = db.prepare("INSERT INTO items VALUES (?,?),(?,?)").unwrap();
+    db.begin().unwrap();
+    db.execute_prepared(
+        &stmt,
+        &[
+            Value::Integer(1),
+            Value::Text("ok1".into()),
+            Value::Integer(2),
+            Value::Text("ok2".into()),
+        ],
+    )
+    .unwrap();
+    // Fails on the second row due to duplicate PK 1: must undo row 3 (page/hint/catalog rev) cleanly.
+    assert!(
+        db.execute_prepared(
+            &stmt,
+            &[
+                Value::Integer(3),
+                Value::Text("rolled".into()),
+                Value::Integer(1),
+                Value::Text("dup".into()),
+            ],
+        )
+        .is_err()
+    );
+    db.execute_prepared(
+        &stmt,
+        &[
+            Value::Integer(4),
+            Value::Text("ok4".into()),
+            Value::Integer(5),
+            Value::Text("ok5".into()),
+        ],
+    )
+    .unwrap();
+    db.commit().unwrap();
+    db.check().unwrap();
+    let res = db
+        .execute("SELECT id, tag FROM items ORDER BY id ASC", &[])
+        .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::Integer(1), Value::Text("ok1".into())],
+            vec![Value::Integer(2), Value::Text("ok2".into())],
+            vec![Value::Integer(4), Value::Text("ok4".into())],
+            vec![Value::Integer(5), Value::Text("ok5".into())],
+        ]
+    );
+}
+
+#[test]
+fn staged_analytics_statement_atomicity_preserves_prior_rows_on_type_null_and_dup_pk() {
+    let f = Fixture::new();
+    let mut db = Database::create(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY NOT NULL, ts INTEGER NOT NULL, tag TEXT NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    db.execute("CREATE INDEX idx_items_ts ON items(ts)", &[])
+        .unwrap();
+    db.execute("CALL opendb_compact_analytics('items')", &[])
+        .unwrap();
+
+    let stmt = db
+        .prepare("INSERT INTO items VALUES (?,?,?),(?,?,?)")
+        .unwrap();
+
+    // Seed 100 even-numbered PKs (2..=200) and commit.
+    db.begin().unwrap();
+    for b in 0..50i64 {
+        let k1 = (b * 2 + 1) * 2;
+        let k2 = (b * 2 + 2) * 2;
+        db.execute_prepared(
+            &stmt,
+            &[
+                Value::Integer(k1),
+                Value::Integer(k1 * 10),
+                Value::Text("init".into()),
+                Value::Integer(k2),
+                Value::Integer(k2 * 10),
+                Value::Text("init".into()),
+            ],
+        )
+        .unwrap();
+    }
+    db.commit().unwrap();
+
+    db.begin().unwrap();
+    // Stage 10 more monotonically increasing PKs (202..=220).
+    for b in 50..55i64 {
+        let k1 = (b * 2 + 1) * 2;
+        let k2 = (b * 2 + 2) * 2;
+        db.execute_prepared(
+            &stmt,
+            &[
+                Value::Integer(k1),
+                Value::Integer(k1 * 10),
+                Value::Text("staged".into()),
+                Value::Integer(k2),
+                Value::Integer(k2 * 10),
+                Value::Text("staged".into()),
+            ],
+        )
+        .unwrap();
+    }
+
+    // 1) Statement fails on NULL in NOT NULL column -> earlier staged rows stay intact.
+    assert!(
+        db.execute_prepared(
+            &stmt,
+            &[
+                Value::Integer(222),
+                Value::Integer(2220),
+                Value::Text("leak_null".into()),
+                Value::Integer(224),
+                Value::Integer(2240),
+                Value::Null,
+            ],
+        )
+        .is_err()
+    );
+
+    // 2) Statement fails on duplicate PK (first row valid, second duplicates PK 100) -> rolls back ONLY this statement.
+    assert!(
+        db.execute_prepared(
+            &stmt,
+            &[
+                Value::Integer(222),
+                Value::Integer(2220),
+                Value::Text("leak_dup".into()),
+                Value::Integer(100),
+                Value::Integer(1000),
+                Value::Text("dup".into()),
+            ],
+        )
+        .is_err()
+    );
+
+    // 3) Out-of-order valid odd keys (< last_pk) fall back cleanly and succeed.
+    db.execute_prepared(
+        &stmt,
+        &[
+            Value::Integer(55),
+            Value::Integer(550),
+            Value::Text("odd55".into()),
+            Value::Integer(222),
+            Value::Integer(2220),
+            Value::Text("tail222".into()),
+        ],
+    )
+    .unwrap();
+    db.commit().unwrap();
+    db.check().unwrap();
+
+    let count = db
+        .execute("SELECT COUNT(*), MIN(id), MAX(id) FROM items", &[])
+        .unwrap();
+    assert_eq!(
+        count.rows,
+        vec![vec![
+            Value::Integer(112),
+            Value::Integer(2),
+            Value::Integer(222)
+        ]]
+    );
+    assert_eq!(
+        db.get_by_key("items", 55).unwrap().unwrap()[2],
+        Value::Text("odd55".into())
+    );
+    assert_eq!(
+        db.get_by_key("items", 222).unwrap().unwrap()[2],
+        Value::Text("tail222".into())
+    );
+}

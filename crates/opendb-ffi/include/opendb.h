@@ -82,6 +82,8 @@ int32_t odb_create(const char *path, odb_database **out);
 int32_t odb_open(const char *path, odb_database **out);
 /* Consumes a non-NULL handle even if close returns an error; NULL is allowed. */
 int32_t odb_close(odb_database *db);
+/* Stable committed in-process reader; separate handle may run with the writer. */
+int32_t odb_read_snapshot(odb_database *db,odb_database **out);
 int32_t odb_begin(odb_database *db);
 int32_t odb_commit(odb_database *db);
 int32_t odb_rollback(odb_database *db);
@@ -99,6 +101,10 @@ int32_t odb_refresh_column_snapshot(odb_database *db, const char *table);
  * Same exclusive database/no-callback-reentrancy contract as other database calls.
  */
 int32_t odb_backup(odb_database *db, const char *path);
+/* Transactional AUTOINCREMENT watermark restore; cannot go below live IDs. */
+int32_t odb_set_sql_sequence(odb_database *db,const char *table,int64_t sequence);
+/* Describe SELECT columns without running row mutations or scanning base data. */
+int32_t odb_describe(odb_database *db,const char *sql,const odb_value *parameters,size_t count,odb_result **out);
 /* token is required and must remain alive until backup and all cancel calls finish.
  * Cancellation does not undo committed source data; ODB_CANCELLED publishes no target.
  */
@@ -123,8 +129,15 @@ int32_t odb_statement_free(odb_statement *statement);
 int32_t odb_result_shape(const odb_result *result, size_t *rows, size_t *columns, uint64_t *affected_rows);
 int32_t odb_result_column(const odb_result *result, size_t index, odb_result_column_t *out);
 /* Clones an independent owned row; free it even if result has already been freed. */
+/* Row-major descriptors; at most 65536 cells per call. Text/blob buffers are
+ * borrowed until result_free or stream callback return. No output on error. */
+int32_t odb_result_values(const odb_result *result, size_t first_row,
+                          size_t row_count, odb_value *out, size_t capacity);
 int32_t odb_result_row(const odb_result *result, size_t index, odb_row **out);
 int32_t odb_result_free(odb_result *result);
+/* Files with SQL-schema feature 0x20 require SQL for row mutations. Typed
+ * insert/update/delete APIs return ODB_UNSUPPORTED to prevent constraint bypass.
+ * SQL execute/statement APIs continue to enforce the persisted rules. */
 int32_t odb_create_table(odb_database *db, const char *name, const odb_column *columns,
                          size_t count, const char *primary_key_or_null);
 int32_t odb_insert(odb_database *db, const char *table, const odb_value *values,
@@ -136,6 +149,81 @@ int32_t odb_row_value(const odb_row *row, size_t index, odb_value *out);
 int32_t odb_row_free(odb_row *row);
 int32_t odb_check(odb_database *db, uint64_t *pages_checked);
 size_t odb_error_message(char *buffer_or_null, size_t capacity);
+
+/* Additive savepoint and Apache Arrow C Data Interface extensions. */
+int32_t odb_savepoint(odb_database *db, const char *name);
+int32_t odb_release_savepoint(odb_database *db, const char *name);
+int32_t odb_rollback_to_savepoint(odb_database *db, const char *name);
+
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+#define ARROW_FLAG_DICTIONARY_ORDERED 1
+#define ARROW_FLAG_NULLABLE 2
+#define ARROW_FLAG_MAP_KEYS_SORTED 4
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+#endif
+
+#ifndef ARROW_C_STREAM_INTERFACE
+#define ARROW_C_STREAM_INTERFACE
+struct ArrowArrayStream {
+    int (*get_schema)(struct ArrowArrayStream *, struct ArrowSchema *out);
+    int (*get_next)(struct ArrowArrayStream *, struct ArrowArray *out);
+    const char *(*get_last_error)(struct ArrowArrayStream *);
+    void (*release)(struct ArrowArrayStream *);
+    void *private_data;
+};
+#endif
+
+int32_t odb_result_export_arrow(const odb_result *result,
+                                struct ArrowSchema *out_schema,
+                                struct ArrowArray *out_array);
+int32_t odb_result_export_arrow_stream(const odb_result *result,
+                                       struct ArrowArrayStream *out_stream);
+struct ArrowSchema *odb_arrow_schema_new(void);
+void odb_arrow_schema_free(struct ArrowSchema *schema);
+struct ArrowArray *odb_arrow_array_new(void);
+void odb_arrow_array_free(struct ArrowArray *array);
+struct ArrowArrayStream *odb_arrow_stream_new(void);
+void odb_arrow_stream_free(struct ArrowArrayStream *stream);
+
+typedef struct odb_open_options_t {
+    uint32_t struct_size;
+    uint32_t cache_pages;
+    uint64_t column_cache_bytes;
+    uint64_t busy_timeout_ms;
+    const char *passphrase;
+    const uint8_t *raw_key;
+    size_t raw_key_len;
+} odb_open_options_t;
+
+int odb_create_with_options(const char *path,
+                            const odb_open_options_t *options,
+                            odb_database **out);
+int odb_open_with_options(const char *path,
+                          const odb_open_options_t *options,
+                          odb_database **out);
 
 #ifdef __cplusplus
 }

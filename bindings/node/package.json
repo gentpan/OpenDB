@@ -11,5 +11,5 @@
     "test": "node --expose-gc --test ../../tests/bindings/node.test.cjs",
     "verify-vendor": "node verify-vendor.cjs"
   },
-  "files": ["index.cjs", "index.d.ts", "worker.cjs", "opendb.node", "README.md", "LICENSE", "vendor/provenance.json", "vendor/napi-sys/LICENSE"]
+  "files": ["index.cjs", "index.d.ts", "worker.cjs", "opendb.node", "prebuilds", "README.md", "LICENSE", "vendor/provenance.json", "vendor/napi-sys/LICENSE"]
 }

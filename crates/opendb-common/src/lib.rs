@@ -1,4 +1,5 @@
-//! Shared identifiers, errors and portable CRC32C.
+#![deny(unsafe_code)]
+//! Shared identifiers, errors and hardware-accelerated / portable CRC32C.
 
 use std::{fmt, io};
 
@@ -6,10 +7,10 @@ mod control;
 mod crc;
 mod value;
 pub use control::{CancellationToken, sort_with_cancellation};
-pub use crc::crc32c;
+pub use crc::{crc32c, crc32c_append, crc32c_page_masked};
 pub use value::{
     DataType, Decoder, RecordValue, Value, decode_record, encode_record, encode_record_refs,
-    put_bytes, visit_record,
+    encode_record_values, put_bytes, visit_record,
 };
 
 pub type PageId = u64;

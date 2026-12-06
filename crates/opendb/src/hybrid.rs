@@ -261,18 +261,31 @@ pub(crate) fn validate_coverage(view: &mut impl PageStore, table: &Table) -> Res
     Ok(())
 }
 pub(crate) fn validate_batch(table: &Table, batch: &ColumnBatch) -> Result<()> {
+    validate_projected_batch(table, batch, None)
+}
+pub(crate) fn validate_projected_batch(
+    table: &Table,
+    batch: &ColumnBatch,
+    retained: Option<&[bool]>,
+) -> Result<()> {
     if batch.columns().len() != table.schema.columns.len() {
         return Err(Error::Corrupt(
             "snapshot column count differs from schema".into(),
         ));
     }
-    for (vector, column) in batch.columns().iter().zip(&table.schema.columns) {
+    for (idx, (vector, column)) in batch
+        .columns()
+        .iter()
+        .zip(&table.schema.columns)
+        .enumerate()
+    {
         if vector.data_type() != column.data_type {
             return Err(Error::Corrupt(
                 "snapshot column type differs from schema".into(),
             ));
         }
-        if !column.nullable && vector.null_count() != 0 {
+        let materialized = retained.is_none_or(|mask| mask.get(idx).copied().unwrap_or(true));
+        if materialized && !column.nullable && vector.null_count() != 0 {
             return Err(Error::Corrupt("snapshot violates NOT NULL".into()));
         }
     }

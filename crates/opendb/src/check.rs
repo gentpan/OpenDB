@@ -12,6 +12,9 @@ struct CheckedStore<'a, S> {
     cancellation: &'a CancellationToken,
 }
 impl<S: PageStore> PageStore for CheckedStore<'_, S> {
+    fn verifies_page_checksums(&self) -> bool {
+        self.inner.verifies_page_checksums()
+    }
     fn read_page(&mut self, id: PageId) -> Result<Page> {
         self.cancellation.check()?;
         let page = self.inner.read_page(id)?;
@@ -40,6 +43,9 @@ impl Database {
     /// Individual I/O, decoding and allocation operations are not preemptible.
     pub fn check_with_cancellation(&mut self, cancellation: &CancellationToken) -> Result<u64> {
         cancellation.check()?;
+        self.materialize_tx_staging()?;
+        self.validate_sql_schema(cancellation)?;
+        self.validate_sql_indexes(cancellation, true)?;
         let tables: Vec<_> = self.active_catalog().tables().cloned().collect();
         self.read(|view| {
             let page_count = view.changes.page_count;
@@ -54,7 +60,12 @@ impl Database {
                     "catalog cache differs from stored metadata".into(),
                 ));
             }
+            let freed_pages =
+                crate::freelist::collect_all(&mut store, loaded.freelist_root(), page_count)?;
             for id in 2..page_count {
+                if freed_pages.contains(&id) {
+                    continue;
+                }
                 let page = store.read_page(id)?;
                 if page.kind == opendb_column::SNAPSHOT_MANIFEST_KIND {
                     let mut decoder = opendb_common::Decoder::new(&page.payload);
@@ -156,21 +167,117 @@ impl Database {
                             .ok_or_else(|| Error::Corrupt("heap count overflow".into()))?;
                     }
                 }
+                if let Some(hint) = table.append_hint
+                    && !heap.visited_page(hint)
+                {
+                    return Err(Error::Corrupt(
+                        "persisted heap cursor is outside the live heap chain".into(),
+                    ));
+                }
+                let mut cold_expected = 0u64;
+                let mut cold_manifest = None;
+                let mut cold_bitmaps = std::collections::HashMap::new();
+                if let Some(analytics) = &table.analytics {
+                    let manifest = opendb_column::AnalyticsManifest::load(
+                        &mut store,
+                        analytics.manifest_root,
+                        table.id,
+                    )?;
+                    let mut live_sum = 0u64;
+                    for leaf in &manifest.leaves {
+                        for seg in &leaf.segments {
+                            cancellation.check()?;
+                            let batch = seg.segment.load(&mut store)?;
+                            hybrid::validate_batch(&table, &batch)?;
+                            if batch.row_count() != seg.rows as usize {
+                                return Err(Error::Corrupt(
+                                    "analytics segment row count mismatch".into(),
+                                ));
+                            }
+                            let maps = opendb_column::compute_zone_maps(&batch)?;
+                            if maps != seg.zone_maps {
+                                return Err(Error::Corrupt(
+                                    "analytics segment zone map mismatch".into(),
+                                ));
+                            }
+                            if seg.has_text_zone_maps
+                                && opendb_column::compute_text_zone_maps(&batch)?
+                                    != seg.text_zone_maps
+                            {
+                                return Err(Error::Corrupt(
+                                    "analytics segment text zone map mismatch".into(),
+                                ));
+                            }
+                            if seg.del_page != 0 {
+                                let del = opendb_column::DeletionBitmap::decode(
+                                    &store.read_page(seg.del_page)?,
+                                    table.id,
+                                    seg.segment_id,
+                                )?;
+                                if del.live_count() != seg.live_rows {
+                                    return Err(Error::Corrupt(
+                                        "deletion bitmap live row mismatch".into(),
+                                    ));
+                                }
+                                cold_bitmaps.insert(seg.segment_id, del);
+                            }
+                            live_sum += u64::from(seg.live_rows);
+                        }
+                    }
+                    if live_sum != analytics.cold_live_rows {
+                        return Err(Error::Corrupt(
+                            "analytics cold live row count mismatch".into(),
+                        ));
+                    }
+                    cold_expected = analytics.cold_live_rows;
+                    cold_manifest = Some(manifest);
+                }
+                if let Some(analytics) = &table.analytics
+                    && analytics.hot_rows != heap_count
+                {
+                    return Err(Error::Corrupt(
+                        "analytics hot row count differs from heap".into(),
+                    ));
+                }
                 if let Some(tree) = &tree {
                     // Heap -> index bijection plus equal counts rejects dangling or
                     // extra index entries without materializing a second result set.
                     let mut index = tree.range_cursor(Bound::Unbounded, Bound::Unbounded);
                     let mut index_count = 0u64;
+                    let mut cold_seen = 0u64;
                     loop {
                         let entries = index.next_batch(&mut store, 1024)?;
                         if entries.is_empty() {
                             break;
                         }
+                        for (_, id) in &entries {
+                            if crate::analytics::is_cold_record(*id) {
+                                let Some(manifest) = &cold_manifest else {
+                                    return Err(Error::Corrupt(
+                                        "cold primary key without analytics manifest".into(),
+                                    ));
+                                };
+                                let (seg_id, row_idx) = crate::analytics::decode_cold_record(*id);
+                                let seg = manifest.find_segment(seg_id).ok_or_else(|| {
+                                    Error::Corrupt("dangling cold segment reference".into())
+                                })?;
+                                if row_idx >= seg.rows as usize
+                                    || cold_bitmaps
+                                        .get(&seg_id)
+                                        .is_some_and(|b| b.is_deleted(row_idx))
+                                {
+                                    return Err(Error::Corrupt(
+                                        "cold primary key points to deleted row".into(),
+                                    ));
+                                }
+                                cold_seen += 1;
+                            }
+                        }
                         index_count = index_count
                             .checked_add(entries.len() as u64)
                             .ok_or_else(|| Error::Corrupt("index count overflow".into()))?;
                     }
-                    if index_count != heap_count {
+                    if cold_seen != cold_expected || index_count != heap_count + cold_expected {
                         return Err(Error::Corrupt("index and heap disagree".into()));
                     }
                 }
