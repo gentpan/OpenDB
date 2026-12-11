@@ -8,6 +8,12 @@ use std::{collections::HashSet, ops::Bound};
 pub const LEAF_KIND: u16 = 3;
 pub const INTERNAL_KIND: u16 = 4;
 pub const ANCHOR_KIND: u16 = 5;
+
+mod byte_btree;
+pub use byte_btree::{
+    BYTE_ANCHOR_KIND, BYTE_INTERNAL_KIND, BYTE_LEAF_KIND, BYTE_MAX_KEY_BYTES, ByteBTree,
+    ByteRangeCursor,
+};
 const HEADER: usize = 32;
 const LEAF_CAPACITY: usize = (MAX_PAYLOAD - HEADER) / 24;
 const INTERNAL_CAPACITY: usize = (MAX_PAYLOAD - HEADER - 8) / 16;
@@ -17,7 +23,7 @@ const BTL2_TARGET_BYTES: usize = MAX_PAYLOAD - 256;
 const BTL2_MIN_KEEP_COUNT: usize = 12_288;
 const BTL2_MIN_KEEP_BYTES: usize = BTL2_TARGET_BYTES * 3 / 4;
 
-fn put_varint(buf: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn put_varint(buf: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         buf.push((value as u8) | 0x80);
         value >>= 7;
@@ -25,7 +31,7 @@ fn put_varint(buf: &mut Vec<u8>, mut value: u64) {
     buf.push(value as u8);
 }
 
-fn varint_len(mut value: u64) -> usize {
+pub(crate) fn varint_len(mut value: u64) -> usize {
     let mut len = 1;
     while value >= 0x80 {
         value >>= 7;
@@ -34,7 +40,7 @@ fn varint_len(mut value: u64) -> usize {
     len
 }
 
-fn read_varint(d: &mut Decoder<'_>) -> Result<u64> {
+pub(crate) fn read_varint(d: &mut Decoder<'_>) -> Result<u64> {
     let mut out = 0u64;
     let mut shift = 0u32;
     loop {

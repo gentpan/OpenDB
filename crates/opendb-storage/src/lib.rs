@@ -573,7 +573,7 @@ impl Storage {
         features: u64,
     ) -> Result<()> {
         self.writable()?;
-        if features & !4094 != 0
+        if features & !(format::KNOWN_FEATURES & !1) != 0
             || features & self.header.features != self.header.features
             || (features & format::FEATURE_ENCRYPTED != 0)
                 != (self.header.features & format::FEATURE_ENCRYPTED != 0)

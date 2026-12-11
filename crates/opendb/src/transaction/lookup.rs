@@ -18,13 +18,8 @@ impl<'a> LookupPages<'a> {
         }
     }
     #[inline]
-    fn check_overflow_feature(&self, kind: u16) -> Result<()> {
-        if kind == opendb_row::OVERFLOW_PAGE_KIND && self.changes.features & 128 == 0 {
-            return Err(Error::Corrupt(
-                "overflow page without required file feature".into(),
-            ));
-        }
-        Ok(())
+    fn check_page_feature(&self, kind: u16) -> Result<()> {
+        check_page_kind_feature(self.changes.features, kind)
     }
 }
 impl PageStore for LookupPages<'_> {
@@ -36,24 +31,28 @@ impl PageStore for LookupPages<'_> {
             return Err(Error::Invalid("page outside transaction range".into()));
         }
         if let Some(page) = self.changes.pages.get(&id) {
+            self.check_page_feature(page.kind)?;
             return visit(page);
         }
+        let features = self.changes.features;
         let slot = &mut self.cache[id as usize % 8];
         if slot.as_ref().is_none_or(|page| page.id != id) {
             *slot = Some(self.storage.read_shared_page(id)?);
         }
-        visit(slot.as_ref().expect("loaded page"))
+        let page = slot.as_ref().expect("loaded page");
+        check_page_kind_feature(features, page.kind)?;
+        visit(page)
     }
     fn read_scan_page(&mut self, id: PageId) -> Result<Page> {
         if id < 2 || id >= self.changes.page_count {
             return Err(Error::Invalid("page outside transaction range".into()));
         }
         if let Some(page) = self.changes.pages.get(&id) {
-            self.check_overflow_feature(page.kind)?;
+            self.check_page_feature(page.kind)?;
             return Ok(page.as_ref().clone());
         }
         let page = self.storage.read_shared_page(id)?;
-        self.check_overflow_feature(page.kind)?;
+        self.check_page_feature(page.kind)?;
         Ok(page)
     }
     fn read_point_page(&mut self, id: PageId) -> Result<Page> {
@@ -68,11 +67,11 @@ impl PageStore for LookupPages<'_> {
             return Err(Error::Invalid("page outside transaction range".into()));
         }
         if let Some(page) = self.changes.pages.get(&id) {
-            self.check_overflow_feature(page.kind)?;
+            self.check_page_feature(page.kind)?;
             return visitor(page.kind, &page.payload);
         }
         self.storage.with_shared_page_payload(id, |kind, payload| {
-            self.check_overflow_feature(kind)?;
+            self.check_page_feature(kind)?;
             visitor(kind, payload)
         })
     }
@@ -85,7 +84,7 @@ impl PageStore for LookupPages<'_> {
     }
     fn read_page(&mut self, id: PageId) -> Result<Page> {
         let page = self.with_page(id, |page| Ok(page.clone()))?;
-        self.check_overflow_feature(page.kind)?;
+        self.check_page_feature(page.kind)?;
         Ok(page)
     }
     fn write_page(&mut self, _: &Page) -> Result<()> {

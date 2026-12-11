@@ -5,6 +5,7 @@ pub const PAGE_HEADER_SIZE: usize = 32;
 pub const MAX_PAYLOAD: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 pub const FORMAT_VERSION: u32 = 1;
 pub(crate) const FEATURE_ENCRYPTED: u64 = 2048;
+pub(crate) const KNOWN_FEATURES: u64 = 8191;
 const HEADER_MAGIC: &[u8; 8] = b"OPENDB01";
 const PAGE_MAGIC: &[u8; 8] = b"ODBPAGE1";
 
@@ -219,7 +220,7 @@ impl Header {
         }
         let flags = u64_at(bytes, 32);
         let catalog_root = u64_at(bytes, 40);
-        if flags & !4095 != 0
+        if flags & !KNOWN_FEATURES != 0
             || (flags & 1 == 0) != (catalog_root == 0)
             || (flags & FEATURE_ENCRYPTED == 0 && !is_all_zero(&bytes[48..64]))
             || !is_all_zero(&bytes[80..PAGE_SIZE - 4])

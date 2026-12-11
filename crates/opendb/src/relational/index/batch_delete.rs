@@ -1,8 +1,9 @@
 //! Resolve independent index reads against the current statement overlay.
-//! Only promoted trees with a single matching entry can unlink directly.
-//! Inline prefixes and duplicate chains must observe earlier removals.
+//! Legacy indexes unlink promoted trees without duplicate chains directly;
+//! compact `ByteBTree` indexes remove exact `(key, target)` batches directly.
 use super::*;
 use crate::PageId;
+use opendb_index::ByteBTree;
 use std::collections::BTreeMap;
 
 struct Removal {
@@ -10,6 +11,7 @@ struct Removal {
     key: i64,
     entry: RecordId,
 }
+
 impl IndexDef {
     fn plan_removal(
         &self,
@@ -17,9 +19,17 @@ impl IndexDef {
         target: RecordId,
         values: &[Value],
     ) -> Result<Option<Removal>> {
+        let IndexStorage::Legacy { entries, .. } = &self.storage else {
+            return Ok(None);
+        };
         let (prefix, key, full) = self.split(values)?;
-        let (_, row) = self
-            .lookup_prefix(view, &prefix)?
+        let IndexStorage::Legacy {
+            buckets, prefixes, ..
+        } = &self.storage
+        else {
+            unreachable!()
+        };
+        let (_, row) = lookup_legacy_prefix(view, buckets, prefixes, &prefix)?
             .ok_or_else(|| err("missing index prefix"))?;
         let Value::Integer(root) = row[1] else {
             return Err(err("index tree type"));
@@ -33,7 +43,7 @@ impl IndexDef {
         let entry = tree
             .get(view, key)?
             .ok_or_else(|| err("index entry missing for live row"))?;
-        let row = index_row(view, &self.entries, entry)?;
+        let row = index_row(view, entries, entry)?;
         if !matches!(&row[0], Value::Blob(k) if *k == full) {
             return Err(err("index removal key mismatch"));
         }
@@ -44,6 +54,18 @@ impl IndexDef {
         }
     }
 }
+
+enum PlannedIndexDelete<'a> {
+    Legacy {
+        removals: Vec<Removal>,
+        fallbacks: Vec<(RecordId, &'a Row)>,
+    },
+    Compact {
+        anchor: PageId,
+        pairs: Vec<(Vec<u8>, RecordId)>,
+    },
+}
+
 impl Engine<'_> {
     pub(in crate::relational) fn delete_independent_rows(
         &mut self,
@@ -58,96 +80,141 @@ impl Engine<'_> {
             .collect();
         let chunk_size = (1024 / (indexes.len() + 1).max(1)).clamp(32, 256);
         for batch in records.chunks(chunk_size) {
-            let mut per_index_removals: Vec<Vec<Removal>> =
-                (0..indexes.len()).map(|_| Vec::new()).collect();
-            let mut per_index_fallbacks: Vec<Vec<(RecordId, &Row)>> =
-                (0..indexes.len()).map(|_| Vec::new()).collect();
-            for (idx, index) in indexes.iter().enumerate() {
-                if index.predicate.is_some() {
-                    for (id, row) in batch {
-                        self.budget.step()?;
-                        per_index_fallbacks[idx].push((*id, row));
+            let mut per_index: Vec<PlannedIndexDelete<'_>> = Vec::with_capacity(indexes.len());
+            for index in &indexes {
+                match &index.storage {
+                    IndexStorage::Compact { anchor } => {
+                        let mut pairs = Vec::with_capacity(batch.len());
+                        for (id, row) in batch {
+                            self.budget.step()?;
+                            if !self.index_applies(index, &row.values)? {
+                                continue;
+                            }
+                            let selected = selected_values(&index.columns, &row.values);
+                            let (encoded_key, _) = encode_compact_key(index.ordered, &selected)?;
+                            pairs.push((encoded_key, *id));
+                        }
+                        per_index.push(PlannedIndexDelete::Compact {
+                            anchor: *anchor,
+                            pairs,
+                        });
                     }
-                    continue;
-                }
-                let budget = &self.budget;
-                #[cfg(unix)]
-                let planned = if batch.len() >= 4 {
-                    self.db.read(|view| {
-                        view.lookup_batch(batch, |pages, (id, row)| {
-                            budget.step()?;
-                            index.plan_removal(pages, *id, &row.values)
-                        })
-                    })?
-                } else {
-                    self.db.read(|view| {
-                        batch
-                            .iter()
-                            .map(|(id, row)| {
-                                budget.step()?;
-                                index.plan_removal(view, *id, &row.values)
-                            })
-                            .collect::<Result<Vec<_>>>()
-                    })?
-                };
-                #[cfg(not(unix))]
-                let planned = self.db.read(|view| {
-                    batch
-                        .iter()
-                        .map(|(id, row)| {
-                            budget.step()?;
-                            index.plan_removal(view, *id, &row.values)
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })?;
-                for ((id, row), removal) in batch.iter().zip(planned) {
-                    self.budget.step()?;
-                    if let Some(removal) = removal {
-                        per_index_removals[idx].push(removal);
-                    } else {
-                        per_index_fallbacks[idx].push((*id, row));
+                    IndexStorage::Legacy { .. } => {
+                        let mut removals = Vec::new();
+                        let mut fallbacks = Vec::new();
+                        if index.predicate.is_some() {
+                            for (id, row) in batch {
+                                self.budget.step()?;
+                                fallbacks.push((*id, row));
+                            }
+                        } else {
+                            let budget = &self.budget;
+                            #[cfg(unix)]
+                            let planned = if batch.len() >= 4 {
+                                self.db.read(|view| {
+                                    view.lookup_batch(batch, |pages, (id, row)| {
+                                        budget.step()?;
+                                        index.plan_removal(pages, *id, &row.values)
+                                    })
+                                })?
+                            } else {
+                                self.db.read(|view| {
+                                    batch
+                                        .iter()
+                                        .map(|(id, row)| {
+                                            budget.step()?;
+                                            index.plan_removal(view, *id, &row.values)
+                                        })
+                                        .collect::<Result<Vec<_>>>()
+                                })?
+                            };
+                            #[cfg(not(unix))]
+                            let planned = self.db.read(|view| {
+                                batch
+                                    .iter()
+                                    .map(|(id, row)| {
+                                        budget.step()?;
+                                        index.plan_removal(view, *id, &row.values)
+                                    })
+                                    .collect::<Result<Vec<_>>>()
+                            })?;
+                            for ((id, row), removal) in batch.iter().zip(planned) {
+                                self.budget.step()?;
+                                if let Some(removal) = removal {
+                                    removals.push(removal);
+                                } else {
+                                    fallbacks.push((*id, row));
+                                }
+                            }
+                        }
+                        per_index.push(PlannedIndexDelete::Legacy {
+                            removals,
+                            fallbacks,
+                        });
                     }
                 }
             }
-            for (index, fallbacks) in indexes.iter().zip(&per_index_fallbacks) {
-                for (id, row) in fallbacks {
-                    self.index_remove(index, *id, &row.values)?;
+
+            for (index, item) in indexes.iter().zip(&per_index) {
+                if let PlannedIndexDelete::Legacy { fallbacks, .. } = item {
+                    for (id, row) in fallbacks {
+                        self.index_remove(index, *id, &row.values)?;
+                    }
                 }
             }
+
             self.db.mutate(|view, catalog| {
-                for (index, removals) in indexes.iter().zip(per_index_removals) {
-                    if removals.is_empty() {
-                        continue;
+                for (index, item) in indexes.iter().zip(per_index) {
+                    match item {
+                        PlannedIndexDelete::Compact { anchor, mut pairs } => {
+                            let expected = pairs.len();
+                            if expected > 0 {
+                                let removed =
+                                    ByteBTree { anchor }.remove_batch(view, &mut pairs)?;
+                                if removed != expected {
+                                    return Err(err("index entry missing for live row"));
+                                }
+                            }
+                        }
+                        PlannedIndexDelete::Legacy { removals, .. } => {
+                            if removals.is_empty() {
+                                continue;
+                            }
+                            let IndexStorage::Legacy { entries, .. } = &index.storage else {
+                                unreachable!()
+                            };
+                            let mut by_tree: BTreeMap<PageId, Vec<(i64, RecordId)>> =
+                                BTreeMap::new();
+                            let mut entry_ids = Vec::with_capacity(removals.len());
+                            let mut min_entry_page = u64::MAX;
+                            for removal in removals {
+                                by_tree
+                                    .entry(removal.tree.anchor)
+                                    .or_default()
+                                    .push((removal.key, removal.entry));
+                                min_entry_page = min_entry_page.min(removal.entry.page);
+                                entry_ids.push(removal.entry);
+                            }
+                            for (anchor, targets) in by_tree {
+                                (BTree { anchor }).remove_matching_batch(view, &targets)?;
+                            }
+                            let deleted_entries = entries.heap().delete_batch(view, &entry_ids)?;
+                            if deleted_entries != entry_ids.len() {
+                                return Err(err("index entry already deleted"));
+                            }
+                            let entry_table_id = catalog.table(&entries.schema.name)?.id;
+                            let hint = Some(min_entry_page);
+                            catalog.record_mutations_with_hint(
+                                view,
+                                entry_table_id,
+                                entry_ids.len() as u64,
+                                hint,
+                            )?;
+                            view.changes
+                                .heap_hints
+                                .insert(entry_table_id, min_entry_page);
+                        }
                     }
-                    let mut by_tree: BTreeMap<PageId, Vec<(i64, RecordId)>> = BTreeMap::new();
-                    let mut entry_ids = Vec::with_capacity(removals.len());
-                    let mut min_entry_page = u64::MAX;
-                    for removal in removals {
-                        by_tree
-                            .entry(removal.tree.anchor)
-                            .or_default()
-                            .push((removal.key, removal.entry));
-                        min_entry_page = min_entry_page.min(removal.entry.page);
-                        entry_ids.push(removal.entry);
-                    }
-                    for (anchor, targets) in by_tree {
-                        (BTree { anchor }).remove_matching_batch(view, &targets)?;
-                    }
-                    let deleted_entries = index.entries.heap().delete_batch(view, &entry_ids)?;
-                    if deleted_entries != entry_ids.len() {
-                        return Err(err("index entry already deleted"));
-                    }
-                    let entry_table_id = catalog.table(&index.entries.schema.name)?.id;
-                    let hint = Some(min_entry_page);
-                    catalog.record_mutations_with_hint(
-                        view,
-                        entry_table_id,
-                        entry_ids.len() as u64,
-                        hint,
-                    )?;
-                    view.changes
-                        .heap_hints
-                        .insert(entry_table_id, min_entry_page);
                 }
                 let table = catalog.table(name)?.clone();
                 let mut row_ids = Vec::with_capacity(batch.len());

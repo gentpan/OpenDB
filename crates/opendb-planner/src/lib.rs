@@ -139,12 +139,23 @@ pub struct BoundOrder {
     pub nulls_first: bool,
 }
 #[derive(Clone, Debug)]
+pub enum SecondaryPlanStorage {
+    Legacy {
+        prefixes: Box<Table>,
+        entries: Box<Table>,
+        tree: u64,
+        single_key: Option<i64>,
+    },
+    Compact {
+        anchor: u64,
+        lower_key: Bound<Vec<u8>>,
+        upper_key: Bound<Vec<u8>>,
+    },
+}
+#[derive(Clone, Debug)]
 pub struct SecondaryAccess {
-    pub single_key: Option<i64>,
     pub name: String,
-    pub prefixes: Table,
-    pub entries: Table,
-    pub tree: u64,
+    pub storage: SecondaryPlanStorage,
     pub prefix: Vec<u8>,
     pub columns: Vec<usize>,
     pub ordered: bool,

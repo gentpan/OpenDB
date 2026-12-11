@@ -263,10 +263,11 @@ fn singleton_prefix_promotion_and_nullable_prefix_scans_preserve_rows() {
         .unwrap();
     }
     q(&mut db, "COMMIT");
-    assert_ne!(db.info().feature_flags & 256, 0);
+    assert_ne!(db.info().feature_flags & 4096, 0);
     assert!(
-        db.info().page_count < 1000,
-        "singleton keys should not allocate dedicated BTree pages"
+        db.info().page_count < 200,
+        "compact indexes should share one ByteBTree instead of per-prefix pages (got {})",
+        db.info().page_count
     );
     q(&mut db, "INSERT INTO tiny VALUES(2000,7,20,'second')");
     assert_eq!(
@@ -673,6 +674,329 @@ fn bulk_delete_reads_wal_and_staged_indexes_and_rolls_back_as_one_statement() {
         )
         .rows[0][0],
         Value::Integer(8)
+    );
+    db.check().unwrap();
+}
+
+#[test]
+fn compact_high_cardinality_composite_indexes_stay_small() {
+    let f = Fixture::new();
+    let mut db = f.db();
+    q(
+        &mut db,
+        "CREATE TABLE events_v2(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            site_id INTEGER NOT NULL,
+            timestamp INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            pathname TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            session_visitor_id TEXT NOT NULL DEFAULT '',
+            source_id TEXT NOT NULL DEFAULT ''
+        )",
+    );
+    q(
+        &mut db,
+        "CREATE INDEX events_site_time ON events_v2(site_id,timestamp)",
+    );
+    q(
+        &mut db,
+        "CREATE INDEX events_visitor_time ON events_v2(site_id,user_id,timestamp DESC)",
+    );
+    q(
+        &mut db,
+        "CREATE INDEX events_session ON events_v2(site_id,session_id,timestamp)",
+    );
+    q(
+        &mut db,
+        "CREATE INDEX events_hash_time ON events_v2(site_id,session_visitor_id,timestamp DESC) WHERE session_visitor_id<>''",
+    );
+    q(
+        &mut db,
+        "CREATE UNIQUE INDEX events_source ON events_v2(site_id,source_id) WHERE source_id<>''",
+    );
+
+    q(&mut db, "BEGIN");
+    let stmt = db
+        .prepare("INSERT INTO events_v2(site_id,timestamp,name,pathname,user_id,session_id,session_visitor_id,source_id) VALUES(1,?,'pageview',?,?,?,?,?)")
+        .unwrap();
+    for i in 0..10_000i64 {
+        let ts = 1_700_000_000 + i * 5;
+        let user_id = format!("u-{:04}", i % 3000);
+        let session_id = format!("s-{:04}", i % 4000);
+        let hash_id = if i % 2 == 0 {
+            format!("h-{:04}", i % 3000)
+        } else {
+            String::new()
+        };
+        let source_id = if i % 5 == 0 {
+            format!("umami:{i}")
+        } else {
+            String::new()
+        };
+        db.execute_prepared(
+            &stmt,
+            &[
+                Value::Integer(ts),
+                Value::Text(format!("/p/{}", i % 50)),
+                Value::Text(user_id),
+                Value::Text(session_id),
+                Value::Text(hash_id),
+                Value::Text(source_id),
+            ],
+        )
+        .unwrap();
+    }
+    q(&mut db, "COMMIT");
+    assert_ne!(db.info().feature_flags & 4096, 0);
+    // Legacy per-prefix BTrees exceeded 20,000 pages for 3K visitors + 4K sessions across 5 indexes.
+    assert!(
+        db.info().page_count < 1500,
+        "expected compact ByteBTree indexes < 1500 pages, got {}",
+        db.info().page_count
+    );
+
+    // Range & point lookups over compact secondary indexes
+    let by_user = q(
+        &mut db,
+        "SELECT count(*) FROM events_v2 WHERE site_id=1 AND user_id='u-0042' AND timestamp>=1700000000",
+    );
+    assert!(matches!(
+        by_user.access_path,
+        Some(AccessPath::SecondaryIndex(_))
+    ));
+    assert_eq!(by_user.rows, vec![vec![Value::Integer(4)]]);
+
+    let by_session = q(
+        &mut db,
+        "SELECT count(*) FROM events_v2 WHERE site_id=1 AND session_id='s-0007' AND timestamp>=1700000000",
+    );
+    assert!(matches!(
+        by_session.access_path,
+        Some(AccessPath::SecondaryIndex(_))
+    ));
+    assert_eq!(by_session.rows, vec![vec![Value::Integer(3)]]);
+
+    let by_hash = q(
+        &mut db,
+        "SELECT count(*) FROM events_v2 WHERE site_id=1 AND session_visitor_id='h-0042' AND session_visitor_id<>'' AND timestamp>=1700000000",
+    );
+    assert!(matches!(
+        by_hash.access_path,
+        Some(AccessPath::SecondaryIndex(_))
+    ));
+    assert_eq!(by_hash.rows, vec![vec![Value::Integer(4)]]);
+
+    // Unique partial constraint enforcement & transactional rollback
+    assert!(
+        db.execute(
+            "INSERT INTO events_v2(site_id,timestamp,name,pathname,user_id,session_id,source_id) VALUES(1,1700099999,'pageview','/dup','u-x','s-x','umami:0')",
+            &[]
+        )
+        .is_err()
+    );
+    q(&mut db, "BEGIN");
+    q(
+        &mut db,
+        "UPDATE events_v2 SET timestamp=1700999999 WHERE site_id=1 AND user_id='u-0042'",
+    );
+    q(
+        &mut db,
+        "DELETE FROM events_v2 WHERE site_id=1 AND session_id='s-0007'",
+    );
+    q(&mut db, "ROLLBACK");
+    assert_eq!(
+        q(&mut db, "SELECT count(*) FROM events_v2").rows,
+        vec![vec![Value::Integer(10_000)]]
+    );
+
+    // DROP INDEX, ALTER TABLE, VACUUM INTO, VACUUM
+    q(&mut db, "DROP INDEX events_hash_time");
+    q(
+        &mut db,
+        "ALTER TABLE events_v2 ADD COLUMN via TEXT NOT NULL DEFAULT ''",
+    );
+    let vacuum_copy = f.0.join("vacuum-into.odb");
+    q(&mut db, &format!("VACUUM INTO '{}'", vacuum_copy.display()));
+    let mut vdb = Database::open(&vacuum_copy).unwrap();
+    assert_eq!(vdb.check().unwrap(), vdb.info().page_count - 2);
+    assert_eq!(
+        q(&mut vdb, "SELECT count(*) FROM events_v2 WHERE site_id=1 AND user_id='u-0042' AND timestamp>=1700000000").rows,
+        vec![vec![Value::Integer(4)]]
+    );
+    vdb.close().unwrap();
+
+    // Analytics compaction + post-compaction unique insert/duplicate rejection/delete
+    q(&mut db, "CALL opendb_compact_analytics('events_v2')");
+    db.check().unwrap();
+    assert!(
+        db.execute(
+            "INSERT INTO events_v2(site_id,timestamp,name,pathname,user_id,session_id,source_id) VALUES(1,1700900001,'pageview','/new','u-z','s-z','umami:0')",
+            &[]
+        )
+        .is_err()
+    );
+    q(
+        &mut db,
+        "INSERT INTO events_v2(site_id,timestamp,name,pathname,user_id,session_id,source_id) VALUES(1,1700900002,'pageview','/ok','u-z','s-z','umami:new-unique')",
+    );
+    assert_eq!(
+        q(
+            &mut db,
+            "DELETE FROM events_v2 WHERE site_id=1 AND source_id='umami:5'"
+        )
+        .affected_rows,
+        1
+    );
+    q(&mut db, "VACUUM");
+    let backup = f.0.join("backup.odb");
+    db.backup(&backup).unwrap();
+    db.close().unwrap();
+
+    let mut reopened = Database::open(&backup).unwrap();
+    reopened.check().unwrap();
+    assert_eq!(
+        q(&mut reopened, "SELECT count(*) FROM events_v2").rows,
+        vec![vec![Value::Integer(10_000)]]
+    );
+}
+
+#[test]
+fn compact_index_handles_long_keys_nul_bytes_null_ordering_and_many_duplicates() {
+    let f = Fixture::new();
+    let mut db = f.db();
+    q(
+        &mut db,
+        "CREATE TABLE ktest(id INTEGER PRIMARY KEY,grp INTEGER NOT NULL,k TEXT,at INTEGER)",
+    );
+    q(&mut db, "CREATE INDEX ktest_txt ON ktest(grp,k)");
+    q(&mut db, "CREATE INDEX ktest_at ON ktest(grp,at)");
+
+    let shared = "p".repeat(600);
+    let long_a = format!("{shared}a{}", "x".repeat(1500));
+    let long_b = format!("{shared}b{}", "x".repeat(1500));
+    let nul_a = "abc\0".to_string();
+    let nul_b = "abc\0\0def".to_string();
+
+    db.execute(
+        "INSERT INTO ktest VALUES(1,1,?,5),(2,1,?,5),(3,1,?,NULL),(4,1,?,10),(5,1,NULL,20)",
+        &[
+            Value::Text(long_a.clone()),
+            Value::Text(long_b.clone()),
+            Value::Text(nul_a.clone()),
+            Value::Text(nul_b.clone()),
+        ],
+    )
+    .unwrap();
+
+    // Exact point lookups for >2KB keys sharing 512B+ prefix and strings with NUL bytes
+    assert_eq!(
+        db.execute(
+            "SELECT id FROM ktest WHERE grp=1 AND k=?",
+            &[Value::Text(long_a.clone())]
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::Integer(1)]]
+    );
+    assert_eq!(
+        db.execute(
+            "SELECT id FROM ktest WHERE grp=1 AND k=?",
+            &[Value::Text(long_b.clone())]
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::Integer(2)]]
+    );
+    assert_eq!(
+        db.execute(
+            "SELECT id FROM ktest WHERE grp=1 AND k=?",
+            &[Value::Text(nul_a.clone())]
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::Integer(3)]]
+    );
+    assert_eq!(
+        db.execute(
+            "SELECT id FROM ktest WHERE grp=1 AND k=?",
+            &[Value::Text(nul_b.clone())]
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::Integer(4)]]
+    );
+
+    // NULL in ordered trailing column must be excluded from upper-bounded integer range
+    assert_eq!(
+        q(&mut db, "SELECT count(*) FROM ktest WHERE grp=1 AND at<=10").rows,
+        vec![vec![Value::Integer(3)]]
+    );
+
+    // 500 duplicate rows on identical (grp, at) spanning multiple leaves
+    q(&mut db, "BEGIN");
+    for id in 100..600 {
+        q(
+            &mut db,
+            &format!("INSERT INTO ktest VALUES({id},2,'dup',77)"),
+        );
+    }
+    q(&mut db, "COMMIT");
+    assert_eq!(
+        q(
+            &mut db,
+            "SELECT count(*) FROM ktest WHERE grp=2 AND at>=70 AND at<=80"
+        )
+        .rows,
+        vec![vec![Value::Integer(500)]]
+    );
+    assert_eq!(
+        q(&mut db, "DELETE FROM ktest WHERE grp=2 AND id<450").affected_rows,
+        350
+    );
+    assert_eq!(
+        q(&mut db, "SELECT count(*) FROM ktest WHERE grp=2 AND at=77").rows,
+        vec![vec![Value::Integer(150)]]
+    );
+    db.check().unwrap();
+}
+
+#[test]
+fn vacuum_reclaims_space_and_preserves_compact_indexes() {
+    let f = Fixture::new();
+    let mut db = f.db();
+    q(
+        &mut db,
+        "CREATE TABLE logs(id INTEGER PRIMARY KEY,site INTEGER NOT NULL,ts INTEGER NOT NULL,tag TEXT NOT NULL)",
+    );
+    q(&mut db, "CREATE INDEX logs_site_ts ON logs(site,ts)");
+    q(&mut db, "CREATE INDEX logs_tag ON logs(site,tag)");
+    q(&mut db, "BEGIN");
+    for i in 0..4000 {
+        q(
+            &mut db,
+            &format!(
+                "INSERT INTO logs VALUES({i},{},{},'tag-{i}')",
+                i % 5,
+                i * 10
+            ),
+        );
+    }
+    q(&mut db, "COMMIT");
+    let full_pages = db.info().page_count;
+
+    q(&mut db, "DROP INDEX logs_tag");
+    q(&mut db, "DELETE FROM logs WHERE id>=500");
+    q(&mut db, "VACUUM");
+    let vacuumed_pages = db.info().page_count;
+    assert!(
+        vacuumed_pages < full_pages / 2,
+        "expected VACUUM to reclaim freed compact index and deleted heap pages: before={full_pages}, after={vacuumed_pages}"
+    );
+    assert_eq!(
+        q(&mut db, "SELECT count(*) FROM logs WHERE site=1 AND ts>=0").rows,
+        vec![vec![Value::Integer(100)]]
     );
     db.check().unwrap();
 }

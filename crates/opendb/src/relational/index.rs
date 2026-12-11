@@ -1,14 +1,43 @@
-//! Durable secondary indexes. Prefixes use collision-checked hash buckets;
-//! integer final columns use native ordered B+Trees, including duplicate chains.
+//! Durable secondary indexes.
+//! Supports legacy hash-bucket + per-prefix BTree indexes (`__opendb_ix_*`) for
+//! existing files and compact prefix-compressed single-tree `ByteBTree` indexes
+//! (`__opendb_kix_*`) for newly created or rebuilt indexes.
 use super::{
     expr::{key, truth},
     schema::{UniqueRule, fields},
     *,
 };
-use crate::{BTree, Column, PageStore, RecordId, Schema};
+use crate::{Column, PageId, PageStore, RecordId, Schema};
+use opendb_index::{BTree, ByteBTree};
 use std::{collections::HashSet, ops::Bound};
+
 pub(crate) const INDEX_META: &str = "__opendb_sql_indexes";
 pub(crate) const INDEX_FEATURE: u64 = 64;
+pub(crate) const COMPACT_INDEX_FEATURE: u64 = 4096;
+const COMPACT_ANCHOR_PREFIX: &str = "__opendb_kix_";
+const MAX_RAW_PREFIX_BYTES: usize = 1024;
+
+#[derive(Clone, Debug)]
+pub(crate) enum IndexStorage {
+    Legacy {
+        buckets: Box<crate::Table>,
+        prefixes: Box<crate::Table>,
+        entries: Box<crate::Table>,
+    },
+    Compact {
+        anchor: PageId,
+    },
+}
+
+pub(crate) type KeyBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+struct IndexChunkEntry {
+    key: Vec<u8>,
+    rid: RecordId,
+    is_long: bool,
+    unique_canon: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IndexDef {
     pub id: i64,
@@ -17,17 +46,18 @@ pub(crate) struct IndexDef {
     pub columns: Vec<usize>,
     pub predicate: Option<ast::Expr>,
     pub unique: bool,
-    pub buckets: crate::Table,
-    pub prefixes: crate::Table,
-    pub entries: crate::Table,
+    pub storage: IndexStorage,
     pub ordered: bool,
 }
+
 fn err(s: &str) -> Error {
     Error::Corrupt(s.into())
 }
+
 fn quoted(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
+
 pub(crate) fn ptr(id: Option<RecordId>) -> Value {
     match id {
         None => Value::Blob(vec![]),
@@ -40,6 +70,7 @@ pub(crate) fn ptr(id: Option<RecordId>) -> Value {
         }
     }
 }
+
 pub(crate) fn unptr(v: &Value) -> Result<Option<RecordId>> {
     let Value::Blob(b) = v else {
         return Err(err("index pointer type"));
@@ -60,11 +91,22 @@ pub(crate) fn unptr(v: &Value) -> Result<Option<RecordId>> {
     }
     Ok(Some(id))
 }
+
 fn hash(bytes: &[u8]) -> i64 {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     }) as i64
 }
+
+fn hash_salted(bytes: &[u8]) -> u64 {
+    let mut h = 0x517cc1b727220a95u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(13);
+    }
+    h
+}
+
 fn schema(name: &str, cols: &[(&str, DataType)]) -> Schema {
     Schema {
         name: name.into(),
@@ -78,6 +120,7 @@ fn schema(name: &str, cols: &[(&str, DataType)]) -> Schema {
             .collect(),
     }
 }
+
 const BUCKET_COLS: &[(&str, DataType)] = &[("hash", DataType::Integer), ("head", DataType::Blob)];
 const PREFIX_COLS: &[(&str, DataType)] = &[
     ("key", DataType::Blob),
@@ -89,10 +132,12 @@ const ENTRY_COLS: &[(&str, DataType)] = &[
     ("target", DataType::Blob),
     ("next", DataType::Blob),
 ];
+
 fn native_get(db: &mut Database, table: &crate::Table, id: RecordId) -> Result<Vec<Value>> {
     db.get(&table.schema.name, id)?
         .ok_or_else(|| err("index points to missing native row"))
 }
+
 fn index_row(view: &mut impl PageStore, table: &crate::Table, id: RecordId) -> Result<Vec<Value>> {
     let bytes = table
         .heap()
@@ -101,15 +146,188 @@ fn index_row(view: &mut impl PageStore, table: &crate::Table, id: RecordId) -> R
     crate::decode_table_row(table, &bytes)
 }
 
+#[inline]
+pub(crate) fn selected_values(columns: &[usize], values: &[Value]) -> Vec<Value> {
+    columns.iter().map(|i| values[*i].clone()).collect()
+}
+
+fn escape_nul_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        if b == 0 {
+            out.push(0x00);
+            out.push(0xFF);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(0x00);
+    out.push(0x00);
+}
+
+#[inline]
+fn encode_ordered_i64(out: &mut Vec<u8>, n: i64) {
+    out.push(0x01);
+    let flipped = (n as u64) ^ (1u64 << 63);
+    out.extend_from_slice(&flipped.to_be_bytes());
+}
+
+fn encode_sort_value(out: &mut Vec<u8>, v: &Value) -> Result<()> {
+    match v {
+        Value::Null => out.push(0x00),
+        Value::Integer(n) => encode_ordered_i64(out, *n),
+        Value::Boolean(b) => encode_ordered_i64(out, i64::from(*b)),
+        Value::Float(f)
+            if f.is_finite()
+                && *f >= -9223372036854775808.0
+                && *f < 9223372036854775808.0
+                && f.fract() == 0.0 =>
+        {
+            encode_ordered_i64(out, *f as i64);
+        }
+        Value::Float(f) => {
+            if !f.is_finite() {
+                return Err(Error::Invalid("nonfinite float index key".into()));
+            }
+            let bits = if *f == 0.0 { 0u64 } else { f.to_bits() };
+            let ordered = if (bits as i64) < 0 {
+                !bits
+            } else {
+                bits ^ (1u64 << 63)
+            };
+            out.push(0x02);
+            out.extend_from_slice(&ordered.to_be_bytes());
+        }
+        Value::Text(s) => {
+            out.push(0x03);
+            escape_nul_bytes(out, s.as_bytes());
+        }
+        Value::Blob(b) => {
+            out.push(0x04);
+            escape_nul_bytes(out, b);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_prefix_part(values: &[Value]) -> Result<(Vec<u8>, bool)> {
+    let mut raw = Vec::with_capacity(values.len().saturating_mul(16));
+    for v in values {
+        encode_sort_value(&mut raw, v)?;
+    }
+    if raw.len() <= MAX_RAW_PREFIX_BYTES {
+        let mut out = Vec::with_capacity(1 + raw.len() + 9);
+        out.push(0x00);
+        out.extend_from_slice(&raw);
+        Ok((out, false))
+    } else {
+        let h1 = hash(&raw) as u64;
+        let h2 = hash_salted(&raw);
+        let mut out = Vec::with_capacity(1 + 256 + 16 + 9);
+        out.push(0x01);
+        out.extend_from_slice(&raw[..256]);
+        out.extend_from_slice(&h1.to_be_bytes());
+        out.extend_from_slice(&h2.to_be_bytes());
+        Ok((out, true))
+    }
+}
+
+fn encode_ordered_tail(out: &mut Vec<u8>, v: &Value) -> Result<()> {
+    match v {
+        Value::Integer(n) => {
+            encode_ordered_i64(out, *n);
+            Ok(())
+        }
+        Value::Null => {
+            out.push(0x00);
+            Ok(())
+        }
+        _ => Err(err("integer index key type")),
+    }
+}
+
+pub(crate) fn encode_compact_key(ordered: bool, selected: &[Value]) -> Result<(Vec<u8>, bool)> {
+    if ordered {
+        let (last, prefix) = selected.split_last().ok_or_else(|| err("empty index"))?;
+        let (mut out, is_long) = encode_prefix_part(prefix)?;
+        encode_ordered_tail(&mut out, last)?;
+        Ok((out, is_long))
+    } else {
+        encode_prefix_part(selected)
+    }
+}
+
+pub(crate) fn encode_ordered_bounds(
+    prefix_values: &[Value],
+    lower: Bound<i64>,
+    upper: Bound<i64>,
+) -> Result<KeyBounds> {
+    let (p, _) = encode_prefix_part(prefix_values)?;
+    let make_key = |n: i64| {
+        let mut buf = Vec::with_capacity(p.len() + 9);
+        buf.extend_from_slice(&p);
+        encode_ordered_i64(&mut buf, n);
+        buf
+    };
+    let lo = match lower {
+        Bound::Included(n) => Bound::Included(make_key(n)),
+        Bound::Excluded(n) => Bound::Excluded(make_key(n)),
+        Bound::Unbounded => Bound::Included(make_key(i64::MIN)),
+    };
+    let hi = match upper {
+        Bound::Included(n) => Bound::Included(make_key(n)),
+        Bound::Excluded(n) => Bound::Excluded(make_key(n)),
+        Bound::Unbounded => Bound::Included(make_key(i64::MAX)),
+    };
+    Ok((lo, hi))
+}
+
+fn parse_compact_anchor(bn: &str, pn: &str, en: &str) -> Result<Option<PageId>> {
+    if let Some(anchor_str) = bn.strip_prefix(COMPACT_ANCHOR_PREFIX)
+        && pn.is_empty()
+        && en.is_empty()
+    {
+        let anchor: PageId = anchor_str
+            .parse()
+            .map_err(|_| err("invalid compact index anchor"))?;
+        if anchor < 2 {
+            return Err(err("invalid compact index anchor page"));
+        }
+        return Ok(Some(anchor));
+    }
+    Ok(None)
+}
+
+fn collect_legacy_index_tree_pages(
+    view: &mut impl PageStore,
+    prefixes: &crate::Table,
+) -> Result<Vec<PageId>> {
+    let mut out = Vec::new();
+    let mut cursor = prefixes.heap().cursor();
+    loop {
+        let batch = cursor.next_batch(view, 512)?;
+        if batch.is_empty() {
+            break;
+        }
+        for (_, bytes) in batch {
+            let row = crate::decode_table_row(prefixes, &bytes)?;
+            if let Value::Integer(root) = row[1]
+                && root >= 2
+            {
+                let tree = BTree {
+                    anchor: root as u64,
+                };
+                out.extend(tree.collect_pages(view)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
 mod batch_delete;
 
 impl IndexDef {
     pub(crate) fn split(&self, values: &[Value]) -> Result<(Vec<u8>, i64, Vec<u8>)> {
-        let selected = self
-            .columns
-            .iter()
-            .map(|i| values[*i].clone())
-            .collect::<Vec<_>>();
+        let selected = selected_values(&self.columns, values);
         let full = key(&selected)?;
         if self.ordered {
             let (last, prefix) = selected.split_last().ok_or_else(|| err("empty index"))?;
@@ -122,40 +340,27 @@ impl IndexDef {
             Ok((full.clone(), 0, full))
         }
     }
-    fn prefix(&self, db: &mut Database, bytes: &[u8]) -> Result<Option<(RecordId, Vec<Value>)>> {
-        db.read(|view| self.lookup_prefix(view, bytes))
-    }
-    pub(crate) fn lookup_prefix(
+
+    fn prefix(
         &self,
-        view: &mut impl PageStore,
+        db: &mut Database,
+        buckets: &crate::Table,
+        prefixes: &crate::Table,
         bytes: &[u8],
     ) -> Result<Option<(RecordId, Vec<Value>)>> {
-        let pk = self
-            .buckets
-            .primary_key
-            .as_ref()
-            .ok_or_else(|| err("index bucket primary key missing"))?;
-        let hash = hash(bytes);
-        let Some(id) = (BTree { anchor: pk.anchor }).get(view, hash)? else {
-            return Ok(None);
-        };
-        let bucket = crate::indexed_row(view, &self.buckets, pk, hash, id)?;
-        let mut head = unptr(&bucket[1])?;
-        let mut seen = HashSet::new();
-        while let Some(id) = head {
-            if !seen.insert(id) {
-                return Err(err("index prefix cycle"));
-            }
-            let row = index_row(view, &self.prefixes, id)?;
-            if matches!(&row[0],Value::Blob(k) if k==bytes) {
-                return Ok(Some((id, row)));
-            }
-            head = unptr(&row[2])?;
-        }
-        Ok(None)
+        db.read(|view| lookup_legacy_prefix(view, buckets, prefixes, bytes))
     }
+
     pub(crate) fn tree(&self, db: &mut Database, prefix: &[u8]) -> Result<Option<IndexTree>> {
-        let Some((id, row)) = self.prefix(db, prefix)? else {
+        let IndexStorage::Legacy {
+            buckets,
+            prefixes,
+            entries,
+        } = &self.storage
+        else {
+            return Err(err("expected legacy index storage"));
+        };
+        let Some((id, row)) = self.prefix(db, buckets, prefixes, prefix)? else {
             return Ok(None);
         };
         let Value::Integer(root) = row[1] else {
@@ -170,7 +375,7 @@ impl IndexDef {
         }
         let single = if root < 0 {
             let rid = inline_id(root)?;
-            let entry = native_get(db, &self.entries, rid)?;
+            let entry = native_get(db, entries, rid)?;
             let Value::Blob(full) = &entry[0] else {
                 return Err(err("inline key type"));
             };
@@ -195,13 +400,44 @@ impl IndexDef {
         };
         Ok(Some(IndexTree {
             root,
-            prefixes: self.prefixes.clone(),
+            prefixes: (**prefixes).clone(),
             id,
             row,
             single,
         }))
     }
 }
+
+pub(crate) fn lookup_legacy_prefix(
+    view: &mut impl PageStore,
+    buckets: &crate::Table,
+    prefixes: &crate::Table,
+    bytes: &[u8],
+) -> Result<Option<(RecordId, Vec<Value>)>> {
+    let pk = buckets
+        .primary_key
+        .as_ref()
+        .ok_or_else(|| err("index bucket primary key missing"))?;
+    let hash = hash(bytes);
+    let Some(id) = (BTree { anchor: pk.anchor }).get(view, hash)? else {
+        return Ok(None);
+    };
+    let bucket = crate::indexed_row(view, buckets, pk, hash, id)?;
+    let mut head = unptr(&bucket[1])?;
+    let mut seen = HashSet::new();
+    while let Some(id) = head {
+        if !seen.insert(id) {
+            return Err(err("index prefix cycle"));
+        }
+        let row = index_row(view, prefixes, id)?;
+        if matches!(&row[0], Value::Blob(k) if k == bytes) {
+            return Ok(Some((id, row)));
+        }
+        head = unptr(&row[2])?;
+    }
+    Ok(None)
+}
+
 impl Engine<'_> {
     pub(crate) fn indexes(&mut self, table: Option<&str>) -> Result<Vec<IndexDef>> {
         if !self.db.has_sql_indexes() {
@@ -216,6 +452,16 @@ impl Engine<'_> {
         }
         let mut out = vec![];
         let mut names = HashSet::new();
+        let features = self
+            .db
+            .pending
+            .as_ref()
+            .map_or(self.db.info().feature_flags, |p| p.changes.features);
+        let page_count = self
+            .db
+            .pending
+            .as_ref()
+            .map_or(self.db.info().page_count, |p| p.changes.page_count);
         for (_, row) in self.mutation_records(INDEX_META)? {
             let [
                 Value::Integer(id),
@@ -245,16 +491,28 @@ impl Engine<'_> {
             }
             let source = self.db.active_catalog().table(target)?.clone();
             let cols = index_columns(&def, &source.schema)?;
-            let buckets = self.db.active_catalog().table(bucket)?.clone();
-            let prefixes = self.db.active_catalog().table(prefix)?.clone();
-            let entry = self.db.active_catalog().table(entries)?.clone();
-            if buckets.schema != schema(bucket, BUCKET_COLS)
-                || prefixes.schema != schema(prefix, PREFIX_COLS)
-                || entry.schema != schema(entries, ENTRY_COLS)
-                || buckets.primary_key.as_ref().map(|p| p.column) != Some(0)
-            {
-                return Err(err("index physical schema mismatch"));
-            }
+            let storage = if let Some(anchor) = parse_compact_anchor(bucket, prefix, entries)? {
+                if anchor >= page_count || features & COMPACT_INDEX_FEATURE == 0 {
+                    return Err(err("compact index anchor or feature invalid"));
+                }
+                IndexStorage::Compact { anchor }
+            } else {
+                let buckets = self.db.active_catalog().table(bucket)?.clone();
+                let prefixes = self.db.active_catalog().table(prefix)?.clone();
+                let entry = self.db.active_catalog().table(entries)?.clone();
+                if buckets.schema != schema(bucket, BUCKET_COLS)
+                    || prefixes.schema != schema(prefix, PREFIX_COLS)
+                    || entry.schema != schema(entries, ENTRY_COLS)
+                    || buckets.primary_key.as_ref().map(|p| p.column) != Some(0)
+                {
+                    return Err(err("index physical schema mismatch"));
+                }
+                IndexStorage::Legacy {
+                    buckets: Box::new(buckets),
+                    prefixes: Box::new(prefixes),
+                    entries: Box::new(entry),
+                }
+            };
             self.validate_expr_opt(def.predicate.as_ref(), &source.schema)?;
             out.push(IndexDef {
                 id: *id,
@@ -266,9 +524,7 @@ impl Engine<'_> {
                 columns: cols,
                 predicate: def.predicate.clone(),
                 unique: def.unique,
-                buckets,
-                prefixes,
-                entries: entry,
+                storage,
             });
         }
         self.index_cache = Some(out.clone());
@@ -277,6 +533,7 @@ impl Engine<'_> {
             .filter(|i| table.is_none_or(|t| i.table == t))
             .collect())
     }
+
     fn validate_expr_opt(&self, e: Option<&ast::Expr>, s: &Schema) -> Result<()> {
         if let Some(e) = e {
             if !super::schema::deterministic(e) {
@@ -286,6 +543,280 @@ impl Engine<'_> {
         }
         Ok(())
     }
+
+    fn create_compact_storage(&mut self) -> Result<(PageId, String)> {
+        let anchor = self.db.mutate(|view, _| {
+            view.changes.features |= COMPACT_INDEX_FEATURE;
+            Ok(ByteBTree::create(view)?.anchor)
+        })?;
+        Ok((anchor, format!("{COMPACT_ANCHOR_PREFIX}{anchor}")))
+    }
+
+    fn check_unique_key_match(
+        &mut self,
+        index: &IndexDef,
+        anchor: PageId,
+        encoded_key: &[u8],
+        is_long: bool,
+        values: &[Value],
+        selected: &[Value],
+    ) -> Result<()> {
+        if !is_long {
+            let exists = self
+                .db
+                .read(|v| ByteBTree { anchor }.has_key(v, encoded_key))?;
+            if exists {
+                return Err(Error::Invalid("unique index constraint failed".into()));
+            }
+            return Ok(());
+        }
+        let target_full = key(selected)?;
+        let _ = values;
+        let mut cur = ByteBTree { anchor }.range_cursor(
+            Bound::Included(encoded_key.to_vec()),
+            Bound::Included(encoded_key.to_vec()),
+        );
+        loop {
+            let batch = self.db.read(|v| cur.next_batch(v, 128))?;
+            if batch.is_empty() {
+                break;
+            }
+            for (_, target) in batch {
+                let current = self
+                    .db
+                    .get(&index.table, target)?
+                    .ok_or_else(|| err("index target deleted"))?;
+                let cur_sel = selected_values(&index.columns, &current);
+                if key(&cur_sel)? == target_full {
+                    return Err(Error::Invalid("unique index constraint failed".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_compact_population_chunk(
+        &mut self,
+        index: &IndexDef,
+        anchor: PageId,
+        chunk: &mut Vec<IndexChunkEntry>,
+        tree_has_rows: &mut bool,
+    ) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut taken = std::mem::take(chunk);
+        taken.sort_unstable_by(|a, b| {
+            a.key.cmp(&b.key).then_with(|| {
+                a.rid
+                    .page
+                    .cmp(&b.rid.page)
+                    .then_with(|| a.rid.slot.cmp(&b.rid.slot))
+                    .then_with(|| a.rid.generation.cmp(&b.rid.generation))
+            })
+        });
+
+        if index.unique {
+            // Check adjacent duplicates within this sorted chunk.
+            let mut same_key_start = 0usize;
+            for i in 0..taken.len() {
+                if i > same_key_start && taken[i].key != taken[same_key_start].key {
+                    same_key_start = i;
+                }
+                if i > same_key_start
+                    && let Some(canon_i) = &taken[i].unique_canon
+                {
+                    for prev in &taken[same_key_start..i] {
+                        if let Some(canon_prev) = &prev.unique_canon
+                            && (!taken[i].is_long || canon_prev == canon_i)
+                        {
+                            return Err(Error::Invalid("unique index constraint failed".into()));
+                        }
+                    }
+                }
+            }
+            // If rows were already flushed in earlier chunks, verify against existing tree.
+            if *tree_has_rows {
+                let mut last_checked_short: Option<Vec<u8>> = None;
+                for item in &taken {
+                    let Some(target_full) = &item.unique_canon else {
+                        continue;
+                    };
+                    if !item.is_long {
+                        if last_checked_short.as_ref() == Some(&item.key) {
+                            continue;
+                        }
+                        if self
+                            .db
+                            .read(|v| ByteBTree { anchor }.has_key(v, &item.key))?
+                        {
+                            return Err(Error::Invalid("unique index constraint failed".into()));
+                        }
+                        last_checked_short = Some(item.key.clone());
+                    } else {
+                        let mut cur = ByteBTree { anchor }.range_cursor(
+                            Bound::Included(item.key.clone()),
+                            Bound::Included(item.key.clone()),
+                        );
+                        loop {
+                            let existing = self.db.read(|v| cur.next_batch(v, 128))?;
+                            if existing.is_empty() {
+                                break;
+                            }
+                            for (_, target) in existing {
+                                let row = self
+                                    .db
+                                    .get(&index.table, target)?
+                                    .ok_or_else(|| err("index target deleted"))?;
+                                let sel = selected_values(&index.columns, &row);
+                                if key(&sel)? == *target_full {
+                                    return Err(Error::Invalid(
+                                        "unique index constraint failed".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut bt_entries: Vec<(Vec<u8>, RecordId)> =
+            taken.into_iter().map(|e| (e.key, e.rid)).collect();
+        self.db.mutate(|view, _| {
+            ByteBTree { anchor }.insert_batch(view, &mut bt_entries)?;
+            Ok(())
+        })?;
+        *tree_has_rows = true;
+        Ok(())
+    }
+
+    fn populate_compact_index(
+        &mut self,
+        index: &IndexDef,
+        source: &crate::Table,
+        anchor: PageId,
+    ) -> Result<()> {
+        if !(index.unique || source.analytics.is_none()) {
+            return Ok(());
+        }
+        let mut chunk: Vec<IndexChunkEntry> = Vec::new();
+        let mut chunk_bytes = 0usize;
+        let mut tree_has_rows = false;
+
+        let mut cursor = source.heap().cursor();
+        loop {
+            self.budget.step()?;
+            let batch = self.db.read(|v| cursor.next_batch(v, 128))?;
+            if batch.is_empty() {
+                break;
+            }
+            for (rid, bytes) in batch {
+                self.budget.step()?;
+                let values = crate::decode_table_row(source, &bytes)?;
+                if !self.index_applies(index, &values)? {
+                    continue;
+                }
+                let selected = selected_values(&index.columns, &values);
+                let (encoded_key, is_long) = encode_compact_key(index.ordered, &selected)?;
+                let canon_opt =
+                    if index.unique && !index.columns.iter().any(|i| values[*i] == Value::Null) {
+                        Some(if is_long { key(&selected)? } else { Vec::new() })
+                    } else {
+                        None
+                    };
+                chunk_bytes = chunk_bytes.saturating_add(
+                    encoded_key.len() + 48 + canon_opt.as_ref().map_or(0, Vec::len),
+                );
+                chunk.push(IndexChunkEntry {
+                    key: encoded_key,
+                    rid,
+                    is_long,
+                    unique_canon: canon_opt,
+                });
+                if chunk.len() >= 65_536
+                    || chunk_bytes >= 4 * 1024 * 1024
+                    || self.budget.exceeds_memory_budget(chunk_bytes + 65_536)
+                {
+                    self.flush_compact_population_chunk(
+                        index,
+                        anchor,
+                        &mut chunk,
+                        &mut tree_has_rows,
+                    )?;
+                    chunk_bytes = 0;
+                }
+            }
+        }
+
+        if index.unique && source.analytics.is_some() {
+            let manifest = self.db.load_analytics_manifest(source)?;
+            for leaf in &manifest.leaves {
+                for seg in &leaf.segments {
+                    if seg.live_rows == 0 {
+                        continue;
+                    }
+                    let (batch, bitmap) = self.db.read(|view| {
+                        let batch = seg.segment.load(view)?;
+                        let bitmap = if seg.del_page != 0 {
+                            Some(opendb_column::DeletionBitmap::decode(
+                                &view.read_page(seg.del_page)?,
+                                source.id,
+                                seg.segment_id,
+                            )?)
+                        } else {
+                            None
+                        };
+                        Ok((batch, bitmap))
+                    })?;
+                    for row_idx in 0..batch.row_count() {
+                        if bitmap.as_ref().is_some_and(|b| b.is_deleted(row_idx)) {
+                            continue;
+                        }
+                        self.budget.step()?;
+                        let values = batch.row(row_idx)?;
+                        if !self.index_applies(index, &values)? {
+                            continue;
+                        }
+                        let selected = selected_values(&index.columns, &values);
+                        let (encoded_key, is_long) = encode_compact_key(index.ordered, &selected)?;
+                        let canon_opt = if !index.columns.iter().any(|i| values[*i] == Value::Null)
+                        {
+                            Some(if is_long { key(&selected)? } else { Vec::new() })
+                        } else {
+                            None
+                        };
+                        let rid = crate::analytics::cold_record_id(seg.segment_id, row_idx);
+                        chunk_bytes = chunk_bytes.saturating_add(
+                            encoded_key.len() + 48 + canon_opt.as_ref().map_or(0, Vec::len),
+                        );
+                        chunk.push(IndexChunkEntry {
+                            key: encoded_key,
+                            rid,
+                            is_long,
+                            unique_canon: canon_opt,
+                        });
+                        if chunk.len() >= 65_536
+                            || chunk_bytes >= 4 * 1024 * 1024
+                            || self.budget.exceeds_memory_budget(chunk_bytes + 65_536)
+                        {
+                            self.flush_compact_population_chunk(
+                                index,
+                                anchor,
+                                &mut chunk,
+                                &mut tree_has_rows,
+                            )?;
+                            chunk_bytes = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.flush_compact_population_chunk(index, anchor, &mut chunk, &mut tree_has_rows)?;
+        Ok(())
+    }
+
     pub(super) fn create_index(
         &mut self,
         def: &ast::CreateIndex,
@@ -347,15 +878,8 @@ impl Engine<'_> {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| Error::Invalid("index identifiers exhausted".into()))?;
-        let nonce = self.db.tables().map(|t| t.id).max().unwrap_or(0) + 1;
-        let bn = format!("__opendb_ix_{nonce}_b");
-        let pn = format!("__opendb_ix_{nonce}_p");
-        let en = format!("__opendb_ix_{nonce}_e");
-        let buckets = self
-            .db
-            .raw_create_table_with_primary_key(schema(&bn, BUCKET_COLS), "hash")?;
-        let prefixes = self.db.raw_create_table(schema(&pn, PREFIX_COLS))?;
-        let entries = self.db.raw_create_table(schema(&en, ENTRY_COLS))?;
+
+        let (anchor, bn) = self.create_compact_storage()?;
         let index = IndexDef {
             id,
             name: name.clone(),
@@ -366,59 +890,9 @@ impl Engine<'_> {
             columns,
             predicate: def.predicate.clone(),
             unique: def.unique,
-            buckets,
-            prefixes,
-            entries,
+            storage: IndexStorage::Compact { anchor },
         };
-        if index.unique || source.analytics.is_none() {
-            let mut cursor = source.heap().cursor();
-            loop {
-                self.budget.step()?;
-                let batch = self.db.read(|v| cursor.next_batch(v, 128))?;
-                if batch.is_empty() {
-                    break;
-                }
-                for (rid, bytes) in batch {
-                    let values = crate::decode_table_row(&source, &bytes)?;
-                    self.index_insert(&index, rid, &values)?;
-                }
-            }
-            if index.unique && source.analytics.is_some() {
-                let manifest = self.db.load_analytics_manifest(&source)?;
-                for leaf in &manifest.leaves {
-                    for seg in &leaf.segments {
-                        if seg.live_rows == 0 {
-                            continue;
-                        }
-                        let (batch, bitmap) = self.db.read(|view| {
-                            let batch = seg.segment.load(view)?;
-                            let bitmap = if seg.del_page != 0 {
-                                Some(opendb_column::DeletionBitmap::decode(
-                                    &view.read_page(seg.del_page)?,
-                                    source.id,
-                                    seg.segment_id,
-                                )?)
-                            } else {
-                                None
-                            };
-                            Ok((batch, bitmap))
-                        })?;
-                        for row_idx in 0..batch.row_count() {
-                            if bitmap.as_ref().is_some_and(|b| b.is_deleted(row_idx)) {
-                                continue;
-                            }
-                            self.budget.step()?;
-                            let values = batch.row(row_idx)?;
-                            self.index_insert(
-                                &index,
-                                crate::analytics::cold_record_id(seg.segment_id, row_idx),
-                                &values,
-                            )?;
-                        }
-                    }
-                }
-            }
-        }
+        self.populate_compact_index(&index, &source, anchor)?;
         self.index_cache = None;
         self.db.raw_insert(
             INDEX_META,
@@ -428,13 +902,14 @@ impl Engine<'_> {
                 Value::Text(ast::Statement::CreateIndex(def.clone()).to_string()),
                 Value::Text(target),
                 Value::Text(bn),
-                Value::Text(pn),
-                Value::Text(en),
+                Value::Text(String::new()),
+                Value::Text(String::new()),
             ],
         )?;
         self.tables.clear();
         Ok(StatementResult::default())
     }
+
     pub(super) fn auto_indexes(&mut self, r: &super::schema::Rules) -> Result<()> {
         for (n, u) in r.unique.iter().enumerate() {
             if r.primary == u.columns
@@ -462,7 +937,8 @@ impl Engine<'_> {
         }
         Ok(())
     }
-    fn index_applies(&mut self, index: &IndexDef, values: &[Value]) -> Result<bool> {
+
+    pub(crate) fn index_applies(&mut self, index: &IndexDef, values: &[Value]) -> Result<bool> {
         match &index.predicate {
             None => Ok(true),
             Some(p) => {
@@ -473,6 +949,7 @@ impl Engine<'_> {
             }
         }
     }
+
     pub(super) fn index_lookup(
         &mut self,
         index: &IndexDef,
@@ -481,98 +958,163 @@ impl Engine<'_> {
         if !self.index_applies(index, values)? {
             return Ok(vec![]);
         }
-        let (prefix, last, full) = index.split(values)?;
-        let Some(tree) = index.tree(self.db, &prefix)? else {
-            return Ok(vec![]);
-        };
-        let mut head = tree.get(self.db, last)?;
-        let mut seen = HashSet::new();
-        let mut out = vec![];
-        while let Some(id) = head {
-            self.budget.step()?;
-            if !seen.insert(id) {
-                return Err(err("index entry cycle"));
+        match &index.storage {
+            IndexStorage::Compact { anchor } => {
+                let selected = selected_values(&index.columns, values);
+                let full = key(&selected)?;
+                let (encoded_key, is_long) = encode_compact_key(index.ordered, &selected)?;
+                let mut cur = ByteBTree { anchor: *anchor }.range_cursor(
+                    Bound::Included(encoded_key.clone()),
+                    Bound::Included(encoded_key),
+                );
+                let mut out = Vec::new();
+                loop {
+                    let batch = self.db.read(|v| cur.next_batch(v, 128))?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for (_, target) in batch {
+                        self.budget.step()?;
+                        let current = self
+                            .db
+                            .get(&index.table, target)?
+                            .ok_or_else(|| err("index target deleted"))?;
+                        let cur_sel = selected_values(&index.columns, &current);
+                        if key(&cur_sel)? != full {
+                            if is_long {
+                                continue;
+                            }
+                            return Err(err("index target differs from indexed key"));
+                        }
+                        if !self.index_applies(index, &current)? {
+                            return Err(err("index target differs from indexed key"));
+                        }
+                        out.push(target);
+                    }
+                }
+                Ok(out)
             }
-            let row = native_get(self.db, &index.entries, id)?;
-            if !matches!(&row[0],Value::Blob(k) if k==&full) {
-                return Err(err("index entry key mismatch"));
+            IndexStorage::Legacy { entries, .. } => {
+                let (prefix, last, full) = index.split(values)?;
+                let Some(tree) = index.tree(self.db, &prefix)? else {
+                    return Ok(vec![]);
+                };
+                let mut head = tree.get(self.db, last)?;
+                let mut seen = HashSet::new();
+                let mut out = vec![];
+                while let Some(id) = head {
+                    self.budget.step()?;
+                    if !seen.insert(id) {
+                        return Err(err("index entry cycle"));
+                    }
+                    let row = native_get(self.db, entries, id)?;
+                    if !matches!(&row[0], Value::Blob(k) if k == &full) {
+                        return Err(err("index entry key mismatch"));
+                    }
+                    let target = unptr(&row[1])?.ok_or_else(|| err("index target missing"))?;
+                    let current = self
+                        .db
+                        .get(&index.table, target)?
+                        .ok_or_else(|| err("index target deleted"))?;
+                    if index.split(&current)?.2 != full || !self.index_applies(index, &current)? {
+                        return Err(err("index target differs from indexed key"));
+                    }
+                    out.push(target);
+                    head = unptr(&row[2])?;
+                }
+                Ok(out)
             }
-            let target = unptr(&row[1])?.ok_or_else(|| err("index target missing"))?;
-            let current = self
-                .db
-                .get(&index.table, target)?
-                .ok_or_else(|| err("index target deleted"))?;
-            if index.split(&current)?.2 != full || !self.index_applies(index, &current)? {
-                return Err(err("index target differs from indexed key"));
-            }
-            out.push(target);
-            head = unptr(&row[2])?;
         }
-        Ok(out)
     }
+
     fn index_insert(&mut self, index: &IndexDef, target: RecordId, values: &[Value]) -> Result<()> {
         if !self.index_applies(index, values)? {
             return Ok(());
         }
-        let (prefix, last, full) = index.split(values)?;
-        let tree = if let Some(tree) = index.tree(self.db, &prefix)? {
-            tree
-        } else {
-            let old = self
-                .db
-                .get_by_key(&index.buckets.schema.name, hash(&prefix))?;
-            let head = old
-                .as_ref()
-                .map(|r| r[1].clone())
-                .unwrap_or_else(|| ptr(None));
-            self.db.mutate(|view, _| {
-                view.changes.features |= 256;
-                Ok(())
-            })?;
-            let rid = self.db.raw_insert(
-                &index.prefixes.schema.name,
-                &[Value::Blob(prefix.clone()), Value::Integer(0), head],
-            )?;
-            if old.is_some() {
-                let bucket = self
-                    .find_key(
-                        &index.buckets.schema.name,
-                        &[0],
-                        &[Value::Integer(hash(&prefix))],
-                        None,
-                        None,
-                    )?
-                    .ok_or_else(|| err("missing index bucket"))?
-                    .0;
-                self.db.raw_update(
-                    &index.buckets.schema.name,
-                    bucket,
-                    &[Value::Integer(hash(&prefix)), ptr(Some(rid))],
-                )?;
-            } else {
-                self.db.raw_insert(
-                    &index.buckets.schema.name,
-                    &[Value::Integer(hash(&prefix)), ptr(Some(rid))],
-                )?;
+        match &index.storage {
+            IndexStorage::Compact { anchor } => {
+                let selected = selected_values(&index.columns, values);
+                let (encoded_key, is_long) = encode_compact_key(index.ordered, &selected)?;
+                if index.unique && !index.columns.iter().any(|i| values[*i] == Value::Null) {
+                    self.check_unique_key_match(
+                        index,
+                        *anchor,
+                        &encoded_key,
+                        is_long,
+                        values,
+                        &selected,
+                    )?;
+                }
+                self.db.mutate(|view, _| {
+                    ByteBTree { anchor: *anchor }.insert(view, &encoded_key, target)?;
+                    Ok(())
+                })
             }
-            index
-                .tree(self.db, &prefix)?
-                .ok_or_else(|| err("created index prefix missing"))?
-        };
-        let head = tree.get(self.db, last)?;
-        if index.unique
-            && !index.columns.iter().any(|i| values[*i] == Value::Null)
-            && head.is_some()
-        {
-            return Err(Error::Invalid("unique index constraint failed".into()));
+            IndexStorage::Legacy {
+                buckets,
+                prefixes,
+                entries,
+            } => {
+                let (prefix, last, full) = index.split(values)?;
+                let tree = if let Some(tree) = index.tree(self.db, &prefix)? {
+                    tree
+                } else {
+                    let old = self.db.get_by_key(&buckets.schema.name, hash(&prefix))?;
+                    let head = old
+                        .as_ref()
+                        .map(|r| r[1].clone())
+                        .unwrap_or_else(|| ptr(None));
+                    self.db.mutate(|view, _| {
+                        view.changes.features |= 256;
+                        Ok(())
+                    })?;
+                    let rid = self.db.raw_insert(
+                        &prefixes.schema.name,
+                        &[Value::Blob(prefix.clone()), Value::Integer(0), head],
+                    )?;
+                    if old.is_some() {
+                        let bucket = self
+                            .find_key(
+                                &buckets.schema.name,
+                                &[0],
+                                &[Value::Integer(hash(&prefix))],
+                                None,
+                                None,
+                            )?
+                            .ok_or_else(|| err("missing index bucket"))?
+                            .0;
+                        self.db.raw_update(
+                            &buckets.schema.name,
+                            bucket,
+                            &[Value::Integer(hash(&prefix)), ptr(Some(rid))],
+                        )?;
+                    } else {
+                        self.db.raw_insert(
+                            &buckets.schema.name,
+                            &[Value::Integer(hash(&prefix)), ptr(Some(rid))],
+                        )?;
+                    }
+                    index
+                        .tree(self.db, &prefix)?
+                        .ok_or_else(|| err("created index prefix missing"))?
+                };
+                let head = tree.get(self.db, last)?;
+                if index.unique
+                    && !index.columns.iter().any(|i| values[*i] == Value::Null)
+                    && head.is_some()
+                {
+                    return Err(Error::Invalid("unique index constraint failed".into()));
+                }
+                let rid = self.db.raw_insert(
+                    &entries.schema.name,
+                    &[Value::Blob(full), ptr(Some(target)), ptr(head)],
+                )?;
+                tree.replace(self.db, last, Some(rid))?;
+                Ok(())
+            }
         }
-        let rid = self.db.raw_insert(
-            &index.entries.schema.name,
-            &[Value::Blob(full), ptr(Some(target)), ptr(head)],
-        )?;
-        tree.replace(self.db, last, Some(rid))?;
-        Ok(())
     }
+
     pub(crate) fn index_remove(
         &mut self,
         index: &IndexDef,
@@ -582,40 +1124,55 @@ impl Engine<'_> {
         if !self.index_applies(index, values)? {
             return Ok(());
         }
-        let (prefix, last, full) = index.split(values)?;
-        let tree = index
-            .tree(self.db, &prefix)?
-            .ok_or_else(|| err("missing index prefix"))?;
-        let mut current = tree.get(self.db, last)?;
-        let mut previous = None;
-        let mut seen = HashSet::new();
-        while let Some(id) = current {
-            self.budget.step()?;
-            if !seen.insert(id) {
-                return Err(err("index removal cycle"));
-            }
-            let row = native_get(self.db, &index.entries, id)?;
-            if !matches!(&row[0],Value::Blob(k) if k==&full) {
-                return Err(err("index removal key mismatch"));
-            }
-            if unptr(&row[1])? == Some(target) {
-                let next = unptr(&row[2])?;
-                if let Some(prior) = previous {
-                    let mut row = native_get(self.db, &index.entries, prior)?;
-                    row[2] = ptr(next);
-                    self.db
-                        .raw_update(&index.entries.schema.name, prior, &row)?;
-                } else {
-                    tree.replace(self.db, last, next)?;
+        match &index.storage {
+            IndexStorage::Compact { anchor } => {
+                let selected = selected_values(&index.columns, values);
+                let (encoded_key, _) = encode_compact_key(index.ordered, &selected)?;
+                let removed = self.db.mutate(|view, _| {
+                    ByteBTree { anchor: *anchor }.delete(view, &encoded_key, target)
+                })?;
+                if !removed {
+                    return Err(err("index entry missing for live row"));
                 }
-                self.db.raw_delete(&index.entries.schema.name, id)?;
-                return Ok(());
+                Ok(())
             }
-            previous = Some(id);
-            current = unptr(&row[2])?;
+            IndexStorage::Legacy { entries, .. } => {
+                let (prefix, last, full) = index.split(values)?;
+                let tree = index
+                    .tree(self.db, &prefix)?
+                    .ok_or_else(|| err("missing index prefix"))?;
+                let mut current = tree.get(self.db, last)?;
+                let mut previous = None;
+                let mut seen = HashSet::new();
+                while let Some(id) = current {
+                    self.budget.step()?;
+                    if !seen.insert(id) {
+                        return Err(err("index removal cycle"));
+                    }
+                    let row = native_get(self.db, entries, id)?;
+                    if !matches!(&row[0], Value::Blob(k) if k == &full) {
+                        return Err(err("index removal key mismatch"));
+                    }
+                    if unptr(&row[1])? == Some(target) {
+                        let next = unptr(&row[2])?;
+                        if let Some(prior) = previous {
+                            let mut row = native_get(self.db, entries, prior)?;
+                            row[2] = ptr(next);
+                            self.db.raw_update(&entries.schema.name, prior, &row)?;
+                        } else {
+                            tree.replace(self.db, last, next)?;
+                        }
+                        self.db.raw_delete(&entries.schema.name, id)?;
+                        return Ok(());
+                    }
+                    previous = Some(id);
+                    current = unptr(&row[2])?;
+                }
+                Err(err("index entry missing for live row"))
+            }
         }
-        Err(err("index entry missing for live row"))
     }
+
     pub(super) fn indexes_insert(
         &mut self,
         name: &str,
@@ -631,6 +1188,7 @@ impl Engine<'_> {
         }
         Ok(())
     }
+
     pub(super) fn indexes_remove(
         &mut self,
         name: &str,
@@ -646,6 +1204,7 @@ impl Engine<'_> {
         }
         Ok(())
     }
+
     pub(super) fn index_rules(&mut self, name: &str, unique: &mut Vec<UniqueRule>) -> Result<()> {
         for index in self.indexes(Some(name))? {
             if !index.unique {
@@ -666,52 +1225,54 @@ impl Engine<'_> {
         }
         Ok(())
     }
+
+    fn free_index_storage(&mut self, storage: &IndexStorage) -> Result<()> {
+        match storage {
+            IndexStorage::Compact { anchor } => self.db.mutate(|view, _| {
+                let pages = ByteBTree { anchor: *anchor }.collect_pages(view)?;
+                view.free_pages(&pages)
+            }),
+            IndexStorage::Legacy {
+                buckets,
+                prefixes,
+                entries,
+            } => {
+                self.db.mutate(|view, _| {
+                    let pages = collect_legacy_index_tree_pages(view, prefixes)?;
+                    view.free_pages(&pages)
+                })?;
+                self.db.drop_table_storage(&buckets.schema.name)?;
+                self.db.drop_table_storage(&prefixes.schema.name)?;
+                self.db.drop_table_storage(&entries.schema.name)?;
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn rebuild_indexes(&mut self, name: &str) -> Result<()> {
         let indices = self.indexes(Some(name))?;
         for index in indices {
-            // Retain allocated native pages but replace current roots atomically. Old
-            // native tables remain structurally valid, just as retired column segments do.
             let rows = self.mutation_records(INDEX_META)?;
             let (meta_id, mut row) = rows
                 .into_iter()
                 .find(|(_, r)| r.values[0] == Value::Integer(index.id))
                 .map(|(id, r)| (id, r.values.clone()))
                 .ok_or_else(|| err("index catalog entry"))?;
-            let nonce = self.db.tables().map(|t| t.id).max().unwrap_or(0) + 1;
-            let bn = format!("__opendb_ix_{nonce}_b");
-            let pn = format!("__opendb_ix_{nonce}_p");
-            let en = format!("__opendb_ix_{nonce}_e");
+            let (anchor, bn) = self.create_compact_storage()?;
             let mut fresh = index.clone();
-            fresh.buckets = self
-                .db
-                .raw_create_table_with_primary_key(schema(&bn, BUCKET_COLS), "hash")?;
-            fresh.prefixes = self.db.raw_create_table(schema(&pn, PREFIX_COLS))?;
-            fresh.entries = self.db.raw_create_table(schema(&en, ENTRY_COLS))?;
+            fresh.storage = IndexStorage::Compact { anchor };
             let source = self.db.active_catalog().table(name)?.clone();
-            if index.unique || source.analytics.is_none() {
-                let mut cursor = source.heap().cursor();
-                loop {
-                    let batch = self.db.read(|v| cursor.next_batch(v, 128))?;
-                    if batch.is_empty() {
-                        break;
-                    }
-                    for (id, bytes) in batch {
-                        self.budget.step()?;
-                        self.index_insert(&fresh, id, &crate::decode_table_row(&source, &bytes)?)?;
-                    }
-                }
-            }
+            self.populate_compact_index(&fresh, &source, anchor)?;
             row[4] = Value::Text(bn);
-            row[5] = Value::Text(pn);
-            row[6] = Value::Text(en);
+            row[5] = Value::Text(String::new());
+            row[6] = Value::Text(String::new());
             self.db.sql_update_row(INDEX_META, meta_id, &row)?;
-            self.db.drop_table_storage(&index.buckets.schema.name)?;
-            self.db.drop_table_storage(&index.prefixes.schema.name)?;
-            self.db.drop_table_storage(&index.entries.schema.name)?;
+            self.free_index_storage(&index.storage)?;
             self.index_cache = None;
         }
         Ok(())
     }
+
     pub(super) fn drop_index(&mut self, name: &str, if_exists: bool) -> Result<()> {
         if name.starts_with("__opendb_") {
             return Err(Error::Invalid(
@@ -720,6 +1281,7 @@ impl Engine<'_> {
         }
         self.drop_index_internal(name, if_exists)
     }
+
     pub(super) fn drop_index_internal(&mut self, name: &str, if_exists: bool) -> Result<()> {
         if !self.db.has_sql_indexes() {
             if if_exists {
@@ -753,11 +1315,24 @@ impl Engine<'_> {
         self.db.raw_delete(INDEX_META, meta_id)?;
         self.index_cache = None;
         self.db.fast_insert_cache.clear();
-        self.db.drop_table_storage(&bn)?;
-        self.db.drop_table_storage(&pn)?;
-        self.db.drop_table_storage(&en)?;
+        if let Some(anchor) = parse_compact_anchor(&bn, &pn, &en)? {
+            self.db.mutate(|view, _| {
+                let pages = ByteBTree { anchor }.collect_pages(view)?;
+                view.free_pages(&pages)
+            })?;
+        } else {
+            let prefixes = self.db.active_catalog().table(&pn)?.clone();
+            self.db.mutate(|view, _| {
+                let pages = collect_legacy_index_tree_pages(view, &prefixes)?;
+                view.free_pages(&pages)
+            })?;
+            self.db.drop_table_storage(&bn)?;
+            self.db.drop_table_storage(&pn)?;
+            self.db.drop_table_storage(&en)?;
+        }
         Ok(())
     }
+
     pub(super) fn rename_table_in_indexes(
         &mut self,
         old_table: &str,
@@ -794,6 +1369,7 @@ impl Engine<'_> {
         self.index_cache = None;
         Ok(())
     }
+
     pub(super) fn rename_column_in_indexes(
         &mut self,
         table: &str,
@@ -845,6 +1421,7 @@ impl Engine<'_> {
         Ok(())
     }
 }
+
 fn index_columns(def: &ast::CreateIndex, schema: &Schema) -> Result<Vec<usize>> {
     if def.using.is_some()
         || def.concurrently
@@ -885,6 +1462,7 @@ fn index_columns(def: &ast::CreateIndex, schema: &Schema) -> Result<Vec<usize>> 
     }
     Ok(cols)
 }
+
 impl Database {
     pub(crate) fn has_sql_indexes(&self) -> bool {
         self.active_catalog()
@@ -903,10 +1481,6 @@ impl Database {
         plan: &mut crate::BoundQuery,
         sample_heap: bool,
     ) -> Result<()> {
-        // Binding already chose an explicit usable analytical snapshot for a
-        // broad scan. Without selectivity statistics a secondary index must not
-        // replace that vector path with per-row heap/index validation. Exact
-        // and narrow primary accesses still precede snapshots during binding.
         if !self.has_sql_indexes()
             || matches!(
                 plan.access_path,
@@ -922,7 +1496,7 @@ impl Database {
         let bounds = crate::secondary::Bounds::from(plan.predicate.as_ref());
         let has_analytics = plan.table.analytics.is_some();
         let mut engine = Engine::new(self, &[], QueryOptions::default(), CancellationToken::new());
-        let mut best = None;
+        let mut best: Option<opendb_planner::SecondaryAccess> = None;
         for index in engine.indexes(Some(&plan.table.schema.name))? {
             if has_analytics && !index.unique {
                 continue;
@@ -983,17 +1557,47 @@ impl Database {
                 (Bound::Included(0), Bound::Included(0))
             };
             let prefix = key(&values)?;
-            let Some(tree) = index.tree(engine.db, &prefix)? else {
-                plan.access_path = crate::AccessPath::Empty;
-                plan.secondary = None;
-                return Ok(());
+            let storage = match &index.storage {
+                IndexStorage::Compact { anchor } => {
+                    let (lower_key, upper_key) = if index.ordered {
+                        encode_ordered_bounds(&values, lower, upper)?
+                    } else {
+                        let (k, _) = encode_prefix_part(&values)?;
+                        (Bound::Included(k.clone()), Bound::Included(k))
+                    };
+                    let any = engine.db.read(|v| {
+                        ByteBTree { anchor: *anchor }.has_any_in_range(v, &lower_key, &upper_key)
+                    })?;
+                    if !any {
+                        plan.access_path = crate::AccessPath::Empty;
+                        plan.secondary = None;
+                        return Ok(());
+                    }
+                    opendb_planner::SecondaryPlanStorage::Compact {
+                        anchor: *anchor,
+                        lower_key,
+                        upper_key,
+                    }
+                }
+                IndexStorage::Legacy {
+                    prefixes, entries, ..
+                } => {
+                    let Some(tree) = index.tree(engine.db, &prefix)? else {
+                        plan.access_path = crate::AccessPath::Empty;
+                        plan.secondary = None;
+                        return Ok(());
+                    };
+                    opendb_planner::SecondaryPlanStorage::Legacy {
+                        prefixes: Box::new((**prefixes).clone()),
+                        entries: Box::new((**entries).clone()),
+                        tree: tree.root as u64,
+                        single_key: tree.single.map(|p| p.0),
+                    }
+                }
             };
             let access = opendb_planner::SecondaryAccess {
                 name: index.name.clone(),
-                prefixes: index.prefixes.clone(),
-                entries: index.entries.clone(),
-                tree: tree.root as u64,
-                single_key: tree.single.map(|p| p.0),
+                storage,
                 prefix,
                 columns: index.columns.clone(),
                 ordered: index.ordered,
@@ -1003,19 +1607,12 @@ impl Database {
             };
             if best
                 .as_ref()
-                .is_none_or(|old: &opendb_planner::SecondaryAccess| {
-                    old.columns.len() < access.columns.len()
-                })
+                .is_none_or(|old| old.columns.len() < access.columns.len())
             {
                 best = Some(access);
             }
         }
         if let Some(access) = best {
-            // A popular equality prefix and a broad time range can cover most
-            // of a large heap. Such an index scan decodes both an index entry
-            // and its heap row for every result. Use a bounded physical-prefix
-            // sample as a cost hint; it never changes the complete predicate.
-            // Small tables and bounded row lookups retain their index path.
             let bounded_rows = matches!(plan.projection, opendb_planner::Projection::Rows(_))
                 && plan
                     .limit
@@ -1033,6 +1630,7 @@ impl Database {
         }
         Ok(())
     }
+
     pub(crate) fn validate_sql_indexes(
         &mut self,
         cancellation: &CancellationToken,
@@ -1045,6 +1643,7 @@ impl Database {
             .map_or(self.info().feature_flags, |p| p.changes.features);
         if (features & INDEX_FEATURE != 0) != present
             || (features & 256 != 0 && !present)
+            || (features & COMPACT_INDEX_FEATURE != 0 && !present)
             || (present && !self.has_sql_schema())
         {
             return Err(err("index feature/catalog mismatch"));
@@ -1061,6 +1660,7 @@ impl Database {
             },
         )
     }
+
     fn validate_sql_indexes_with_options(
         &mut self,
         cancellation: &CancellationToken,
@@ -1070,123 +1670,213 @@ impl Database {
         let mut engine = Engine::new(self, &[], options, cancellation.clone());
         let definitions = engine.indexes(None)?;
         let mut physical = HashSet::new();
+        let mut compact_anchors = HashSet::new();
         for index in definitions {
-            for table in [&index.buckets, &index.prefixes, &index.entries] {
-                if !table.schema.name.starts_with("__opendb_ix_") || !physical.insert(table.id) {
-                    return Err(err("index physical ownership overlap"));
+            match &index.storage {
+                IndexStorage::Compact { anchor } => {
+                    if !compact_anchors.insert(*anchor) {
+                        return Err(err("index physical ownership overlap"));
+                    }
+                }
+                IndexStorage::Legacy {
+                    buckets,
+                    prefixes,
+                    entries,
+                } => {
+                    for table in [buckets, prefixes, entries] {
+                        if !table.schema.name.starts_with("__opendb_ix_")
+                            || !physical.insert(table.id)
+                        {
+                            return Err(err("index physical ownership overlap"));
+                        }
+                    }
                 }
             }
             if !deep {
                 continue;
             }
-            let mut prefix_count = 0u64;
-            let mut entry_count = 0u64;
-            // Bucket directories can contain millions of distinct prefixes.
-            // Validate one bounded heap batch, never a complete relation.
-            let mut bucket_cursor = index.buckets.heap().cursor();
-            loop {
-                engine.budget.step()?;
-                let buckets = engine.db.read(|v| bucket_cursor.next_batch(v, 128))?;
-                if buckets.is_empty() {
-                    break;
-                }
-                for (_, encoded) in buckets {
-                    let bucket = crate::decode_table_row(&index.buckets, &encoded)?;
-                    let Value::Integer(bucket_hash) = bucket[0] else {
-                        return Err(err("index bucket hash"));
-                    };
-                    let mut current = unptr(&bucket[1])?;
-                    let mut seen_prefix = HashSet::new();
-                    let mut prefix_keys = HashSet::new();
-                    let mut charges = vec![];
-                    while let Some(id) = current {
-                        engine.budget.step()?;
-                        if !seen_prefix.insert(id) {
-                            return Err(err("index prefix cycle"));
+
+            let entry_count = match &index.storage {
+                IndexStorage::Compact { anchor } => {
+                    let tree = ByteBTree { anchor: *anchor };
+                    let tree_count = engine.db.read(|v| tree.check(v))?;
+                    let mut observed = 0u64;
+                    let mut cursor = tree.range_cursor(Bound::Unbounded, Bound::Unbounded);
+                    let mut prev_short_key: Option<Vec<u8>> = None;
+                    let mut prev_long_key: Option<Vec<u8>> = None;
+                    let mut same_long_canons: HashSet<Vec<u8>> = HashSet::new();
+                    loop {
+                        let batch = engine.db.read(|v| cursor.next_batch(v, 128))?;
+                        if batch.is_empty() {
+                            break;
                         }
-                        prefix_count += 1;
-                        let prefix = native_get(engine.db, &index.prefixes, id)?;
-                        let Value::Blob(bytes) = &prefix[0] else {
-                            return Err(err("index prefix value"));
-                        };
-                        if hash(bytes) != bucket_hash || !prefix_keys.insert(bytes.clone()) {
-                            return Err(err("index prefix hash/uniqueness mismatch"));
-                        }
-                        charges.push(engine.budget.charge(bytes.len().saturating_add(96))?);
-                        let tree = index
-                            .tree(engine.db, bytes)?
-                            .ok_or_else(|| err("missing checked prefix"))?;
-                        tree.check(engine.db)?;
-                        let mut range = tree.range_cursor(Bound::Unbounded, Bound::Unbounded);
-                        loop {
-                            let heads = engine.db.read(|v| range.next_batch(v, 128))?;
-                            if heads.is_empty() {
-                                break;
+                        for (key_bytes, target) in batch {
+                            engine.budget.step()?;
+                            observed += 1;
+                            let values = engine
+                                .db
+                                .get(&index.table, target)?
+                                .ok_or_else(|| err("index target not live"))?;
+                            let selected = selected_values(&index.columns, &values);
+                            let (actual_key, is_long) =
+                                encode_compact_key(index.ordered, &selected)?;
+                            if actual_key != key_bytes || !engine.index_applies(&index, &values)? {
+                                return Err(err("index entry inconsistent with source"));
                             }
-                            for (last, head) in heads {
-                                let mut next = Some(head);
-                                let mut seen = HashSet::new();
-                                let mut targets = HashSet::new();
-                                let mut target_charges = vec![];
-                                let mut unique_count = 0;
-                                while let Some(node) = next {
-                                    engine.budget.step()?;
-                                    if !seen.insert(node) {
-                                        return Err(err("index entry cycle"));
+                            if index.unique
+                                && !index.columns.iter().any(|i| values[*i] == Value::Null)
+                            {
+                                if !is_long {
+                                    if prev_short_key.as_ref() == Some(&key_bytes) {
+                                        return Err(err("duplicate unique index key"));
                                     }
-                                    entry_count += 1;
-                                    let entry = native_get(engine.db, &index.entries, node)?;
-                                    let target = unptr(&entry[1])?
-                                        .ok_or_else(|| err("empty index target"))?;
-                                    let values = engine
-                                        .db
-                                        .get(&index.table, target)?
-                                        .ok_or_else(|| err("index target not live"))?;
-                                    if !targets.insert(target) {
-                                        return Err(err("duplicate target in index bucket"));
+                                    prev_short_key = Some(key_bytes);
+                                    prev_long_key = None;
+                                    same_long_canons.clear();
+                                } else {
+                                    let full = key(&selected)?;
+                                    if prev_long_key.as_ref() != Some(&key_bytes) {
+                                        same_long_canons.clear();
+                                        prev_long_key = Some(key_bytes);
                                     }
-                                    target_charges.push(engine.budget.charge(96)?);
-                                    let (actual, actual_last, full) = index.split(&values)?;
-                                    if actual != *bytes
-                                        || actual_last != last
-                                        || !matches!(&entry[0],Value::Blob(k) if k==&full)
-                                        || !engine.index_applies(&index, &values)?
-                                    {
-                                        return Err(err("index entry inconsistent with source"));
+                                    prev_short_key = None;
+                                    if !same_long_canons.insert(full) {
+                                        return Err(err("duplicate unique index key"));
                                     }
-                                    if index.unique
-                                        && !index.columns.iter().any(|i| values[*i] == Value::Null)
-                                    {
-                                        unique_count += 1;
-                                        if unique_count > 1 {
-                                            return Err(err("duplicate unique index key"));
-                                        }
-                                    }
-                                    next = unptr(&entry[2])?;
                                 }
                             }
                         }
-                        current = unptr(&prefix[2])?;
                     }
+                    if observed != tree_count {
+                        return Err(err("compact index count mismatch"));
+                    }
+                    observed
                 }
-            }
-            let native_count = |db: &mut Database, name: &str| -> Result<u64> {
-                let mut q = crate::Query::new(name);
-                q.select = vec![crate::SelectItem::aggregate(
-                    crate::AggregateExpr::CountStar,
-                    "n",
-                )];
-                let r = db.query(&q, &[], QueryOptions::default())?;
-                match r.rows[0][0] {
-                    Value::Integer(n) if n >= 0 => Ok(n as u64),
-                    _ => Err(err("index count")),
+                IndexStorage::Legacy {
+                    buckets,
+                    prefixes,
+                    entries,
+                } => {
+                    let mut prefix_count = 0u64;
+                    let mut entry_count = 0u64;
+                    let mut bucket_cursor = buckets.heap().cursor();
+                    loop {
+                        engine.budget.step()?;
+                        let bbatch = engine.db.read(|v| bucket_cursor.next_batch(v, 128))?;
+                        if bbatch.is_empty() {
+                            break;
+                        }
+                        for (_, encoded) in bbatch {
+                            let bucket = crate::decode_table_row(buckets, &encoded)?;
+                            let Value::Integer(bucket_hash) = bucket[0] else {
+                                return Err(err("index bucket hash"));
+                            };
+                            let mut current = unptr(&bucket[1])?;
+                            let mut seen_prefix = HashSet::new();
+                            let mut prefix_keys = HashSet::new();
+                            let mut charges = vec![];
+                            while let Some(id) = current {
+                                engine.budget.step()?;
+                                if !seen_prefix.insert(id) {
+                                    return Err(err("index prefix cycle"));
+                                }
+                                prefix_count += 1;
+                                let prefix = native_get(engine.db, prefixes, id)?;
+                                let Value::Blob(bytes) = &prefix[0] else {
+                                    return Err(err("index prefix value"));
+                                };
+                                if hash(bytes) != bucket_hash || !prefix_keys.insert(bytes.clone())
+                                {
+                                    return Err(err("index prefix hash/uniqueness mismatch"));
+                                }
+                                charges.push(engine.budget.charge(bytes.len().saturating_add(96))?);
+                                let tree = index
+                                    .tree(engine.db, bytes)?
+                                    .ok_or_else(|| err("missing checked prefix"))?;
+                                tree.check(engine.db)?;
+                                let mut range =
+                                    tree.range_cursor(Bound::Unbounded, Bound::Unbounded);
+                                loop {
+                                    let heads = engine.db.read(|v| range.next_batch(v, 128))?;
+                                    if heads.is_empty() {
+                                        break;
+                                    }
+                                    for (last, head) in heads {
+                                        let mut next = Some(head);
+                                        let mut seen = HashSet::new();
+                                        let mut targets = HashSet::new();
+                                        let mut target_charges = vec![];
+                                        let mut unique_count = 0;
+                                        while let Some(node) = next {
+                                            engine.budget.step()?;
+                                            if !seen.insert(node) {
+                                                return Err(err("index entry cycle"));
+                                            }
+                                            entry_count += 1;
+                                            let entry = native_get(engine.db, entries, node)?;
+                                            let target = unptr(&entry[1])?
+                                                .ok_or_else(|| err("empty index target"))?;
+                                            let values = engine
+                                                .db
+                                                .get(&index.table, target)?
+                                                .ok_or_else(|| err("index target not live"))?;
+                                            if !targets.insert(target) {
+                                                return Err(err(
+                                                    "duplicate target in index bucket",
+                                                ));
+                                            }
+                                            target_charges.push(engine.budget.charge(96)?);
+                                            let (actual, actual_last, full) =
+                                                index.split(&values)?;
+                                            if actual != *bytes
+                                                || actual_last != last
+                                                || !matches!(&entry[0], Value::Blob(k) if k == &full)
+                                                || !engine.index_applies(&index, &values)?
+                                            {
+                                                return Err(err(
+                                                    "index entry inconsistent with source",
+                                                ));
+                                            }
+                                            if index.unique
+                                                && !index
+                                                    .columns
+                                                    .iter()
+                                                    .any(|i| values[*i] == Value::Null)
+                                            {
+                                                unique_count += 1;
+                                                if unique_count > 1 {
+                                                    return Err(err("duplicate unique index key"));
+                                                }
+                                            }
+                                            next = unptr(&entry[2])?;
+                                        }
+                                    }
+                                }
+                                current = unptr(&prefix[2])?;
+                            }
+                        }
+                    }
+                    let native_count = |db: &mut Database, name: &str| -> Result<u64> {
+                        let mut q = crate::Query::new(name);
+                        q.select = vec![crate::SelectItem::aggregate(
+                            crate::AggregateExpr::CountStar,
+                            "n",
+                        )];
+                        let r = db.query(&q, &[], QueryOptions::default())?;
+                        match r.rows[0][0] {
+                            Value::Integer(n) if n >= 0 => Ok(n as u64),
+                            _ => Err(err("index count")),
+                        }
+                    };
+                    if native_count(engine.db, &prefixes.schema.name)? != prefix_count
+                        || native_count(engine.db, &entries.schema.name)? != entry_count
+                    {
+                        return Err(err("unreachable physical index records"));
+                    }
+                    entry_count
                 }
             };
-            if native_count(engine.db, &index.prefixes.schema.name)? != prefix_count
-                || native_count(engine.db, &index.entries.schema.name)? != entry_count
-            {
-                return Err(err("unreachable physical index records"));
-            }
+
             let source = engine.db.active_catalog().table(&index.table)?.clone();
             let mut expected = 0u64;
             if index.unique || source.analytics.is_none() {
@@ -1313,40 +2003,81 @@ impl Engine<'_> {
         values: &[Value],
         exclude: Option<RecordId>,
     ) -> Result<Option<(RecordId, Row)>> {
-        let prefix = key(values)?;
-        let Some(tree) = index.tree(self.db, &prefix)? else {
-            return Ok(None);
-        };
-        let mut cursor = tree.range_cursor(Bound::Unbounded, Bound::Unbounded);
-        while let Some((_, head)) = self.db.read(|v| cursor.next_batch(v, 1))?.pop() {
-            let mut head = Some(head);
-            let mut seen = HashSet::new();
-            while let Some(id) = head {
-                self.budget.step()?;
-                if !seen.insert(id) {
-                    return Err(err("index entry cycle"));
+        match &index.storage {
+            IndexStorage::Compact { anchor } => {
+                let canonical_prefix = key(values)?;
+                let (p, is_long) = encode_prefix_part(values)?;
+                let mut lo_key = Vec::with_capacity(p.len() + 1);
+                lo_key.extend_from_slice(&p);
+                lo_key.push(0x00);
+                let mut hi_key = Vec::with_capacity(p.len() + 9);
+                hi_key.extend_from_slice(&p);
+                encode_ordered_i64(&mut hi_key, i64::MAX);
+
+                let mut cursor = ByteBTree { anchor: *anchor }
+                    .range_cursor(Bound::Included(lo_key), Bound::Included(hi_key));
+                loop {
+                    let batch = self.db.read(|v| cursor.next_batch(v, 128))?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for (_, target) in batch {
+                        self.budget.step()?;
+                        let current = self
+                            .db
+                            .get(&index.table, target)?
+                            .ok_or_else(|| err("missing index row"))?;
+                        let selected = selected_values(&index.columns, &current);
+                        let prefix_slice = &selected[..selected.len() - 1];
+                        if key(prefix_slice)? != canonical_prefix {
+                            if is_long {
+                                continue;
+                            }
+                            return Err(err("index prefix mismatch"));
+                        }
+                        if Some(target) != exclude {
+                            return Ok(Some((target, self.budget.row(current)?)));
+                        }
+                    }
                 }
-                let entry = native_get(self.db, &index.entries, id)?;
-                let target = unptr(&entry[1])?.ok_or_else(|| err("missing index target"))?;
-                let current = self
-                    .db
-                    .get(&index.table, target)?
-                    .ok_or_else(|| err("missing index row"))?;
-                if index.split(&current)?.0 != prefix {
-                    return Err(err("index prefix mismatch"));
+                Ok(None)
+            }
+            IndexStorage::Legacy { entries, .. } => {
+                let prefix = key(values)?;
+                let Some(tree) = index.tree(self.db, &prefix)? else {
+                    return Ok(None);
+                };
+                let mut cursor = tree.range_cursor(Bound::Unbounded, Bound::Unbounded);
+                while let Some((_, head)) = self.db.read(|v| cursor.next_batch(v, 1))?.pop() {
+                    let mut head = Some(head);
+                    let mut seen = HashSet::new();
+                    while let Some(id) = head {
+                        self.budget.step()?;
+                        if !seen.insert(id) {
+                            return Err(err("index entry cycle"));
+                        }
+                        let entry = native_get(self.db, entries, id)?;
+                        let target =
+                            unptr(&entry[1])?.ok_or_else(|| err("missing index target"))?;
+                        let current = self
+                            .db
+                            .get(&index.table, target)?
+                            .ok_or_else(|| err("missing index row"))?;
+                        if index.split(&current)?.0 != prefix {
+                            return Err(err("index prefix mismatch"));
+                        }
+                        if Some(target) != exclude {
+                            return Ok(Some((target, self.budget.row(current)?)));
+                        }
+                        head = unptr(&entry[2])?;
+                    }
                 }
-                if Some(target) != exclude {
-                    return Ok(Some((target, self.budget.row(current)?)));
-                }
-                head = unptr(&entry[2])?;
+                Ok(None)
             }
         }
-        Ok(None)
     }
 }
 
-// A singleton prefix stores its entry ID directly. Promotion allocates the
-// existing ordered BTree only when a second distinct integer key is present.
 fn pack_inline(id: RecordId) -> Option<i64> {
     if id.page > u32::MAX as u64 || id.slot > 255 || id.generation == 0 || id.generation > 0x7fffff
     {
@@ -1354,6 +2085,7 @@ fn pack_inline(id: RecordId) -> Option<i64> {
     }
     Some(((1u64 << 63) | (id.page << 31) | ((id.slot as u64) << 23) | id.generation as u64) as i64)
 }
+
 pub(crate) fn inline_id(root: i64) -> Result<RecordId> {
     if root >= 0 {
         return Err(err("expected inline index reference"));
@@ -1369,6 +2101,7 @@ pub(crate) fn inline_id(root: i64) -> Result<RecordId> {
     }
     Ok(id)
 }
+
 pub(crate) struct IndexTree {
     root: i64,
     prefixes: crate::Table,
@@ -1376,6 +2109,7 @@ pub(crate) struct IndexTree {
     row: Vec<Value>,
     single: Option<(i64, RecordId)>,
 }
+
 impl IndexTree {
     fn get(&self, db: &mut Database, key: i64) -> Result<Option<RecordId>> {
         if self.root >= 2 {
@@ -1389,6 +2123,7 @@ impl IndexTree {
             Ok(self.single.filter(|p| p.0 == key).map(|p| p.1))
         }
     }
+
     fn replace(&self, db: &mut Database, key: i64, value: Option<RecordId>) -> Result<()> {
         if self.root >= 2 {
             return db.mutate(|v, _| {
@@ -1435,6 +2170,7 @@ impl IndexTree {
         })?;
         db.raw_update(&self.prefixes.schema.name, self.id, &row)
     }
+
     fn check(&self, db: &mut Database) -> Result<()> {
         if self.root >= 2 {
             db.read(|v| {
@@ -1455,14 +2191,17 @@ impl IndexTree {
             Ok(())
         }
     }
+
     fn range_cursor(&self, lower: Bound<i64>, upper: Bound<i64>) -> IndexRange {
         IndexRange::new(self.root, self.single.map(|p| p.0), lower, upper)
     }
 }
+
 pub(crate) enum IndexRange {
     Tree(opendb_index::RangeCursor),
     Single(Option<(i64, RecordId)>),
 }
+
 impl IndexRange {
     pub(crate) fn new(root: i64, key: Option<i64>, lower: Bound<i64>, upper: Bound<i64>) -> Self {
         if root >= 2 {
@@ -1491,6 +2230,7 @@ impl IndexRange {
         });
         Self::Single(value)
     }
+
     pub(crate) fn next_batch(
         &mut self,
         view: &mut crate::transaction::View<'_>,
@@ -1514,7 +2254,11 @@ mod integrity_streaming_tests {
         ));
         let _ = std::fs::remove_file(&path);
         let mut db = Database::create(&path).unwrap();
-        db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY,site INTEGER NOT NULL,visitor TEXT NOT NULL)",&[]).unwrap();
+        db.execute(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY,site INTEGER NOT NULL,visitor TEXT NOT NULL)",
+            &[],
+        )
+        .unwrap();
         db.execute("CREATE INDEX visitors ON events(site,visitor)", &[])
             .unwrap();
         for batch in 0..40 {

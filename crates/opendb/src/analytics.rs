@@ -3,7 +3,12 @@
 use crate::{
     BTree, CancellationToken, ColumnBatch, ColumnSegment, Database, Error, PageId, PageStore,
     Predicate, QueryOptions, RecordId, Result, Table, Value, integer_key,
-    relational::{Engine, index::IndexDef},
+    relational::{
+        Engine,
+        index::{
+            IndexDef, IndexStorage, encode_compact_key, lookup_legacy_prefix, selected_values,
+        },
+    },
     transaction::View,
 };
 use opendb_catalog::AnalyticsTierMeta;
@@ -454,6 +459,14 @@ impl Database {
 
                 let mut pk_updates = Vec::with_capacity(live_rows.len());
                 let mut target_map: HashMap<(String, RecordId), RecordId> = HashMap::new();
+                let compact_unique_source = if unique_indexes
+                    .iter()
+                    .any(|ix| matches!(ix.storage, IndexStorage::Compact { .. }))
+                {
+                    live_rows.clone()
+                } else {
+                    Vec::new()
+                };
                 let new_segs = create_analytics_segments(
                     view,
                     cur_table.id,
@@ -469,9 +482,12 @@ impl Database {
                     },
                 )?;
                 if !unique_indexes.is_empty() {
-                    for ix in &unique_indexes {
-                        update_unique_entry_targets(view, ix, &target_map)?;
-                    }
+                    update_unique_targets(
+                        view,
+                        &unique_indexes,
+                        &target_map,
+                        &compact_unique_source,
+                    )?;
                 }
                 if !pk_updates.is_empty() {
                     (BTree { anchor: pk.anchor }).update_matching_batch(view, &pk_updates)?;
@@ -552,30 +568,47 @@ impl Database {
 
         // Remove flushed rows from non-unique indexes and hot heap, update PK + unique indexes,
         // and write compressed cold segments.
-        let mut non_unique_removals = Vec::new();
-        for ix in non_unique_indexes {
-            if ix.predicate.is_some() {
-                continue;
-            }
-            let planned = self.read(|view| {
-                chunk
-                    .iter()
-                    .map(|(id, values)| plan_index_removal(ix, view, *id, values))
-                    .collect::<Result<Vec<_>>>()
-            })?;
-            non_unique_removals.push((ix, planned));
-        }
-
-        // Handle any inline/partial index entries outside batched mutate first.
-        let mut simple_rem = vec![Vec::new(); non_unique_indexes.len()];
+        type CompactChunkRemoval = Option<(PageId, Vec<(Vec<u8>, RecordId)>)>;
+        let mut legacy_simple = vec![Vec::new(); non_unique_indexes.len()];
+        let mut compact_removals: Vec<CompactChunkRemoval> = vec![None; non_unique_indexes.len()];
         let mut fallback_rem = vec![Vec::new(); non_unique_indexes.len()];
-        for (i, (ix, planned)) in non_unique_removals.into_iter().enumerate() {
-            let _ = ix;
-            for ((id, values), opt) in chunk.iter().zip(planned) {
-                if let Some(rem) = opt {
-                    simple_rem[i].push(rem);
-                } else {
-                    fallback_rem[i].push((*id, values));
+        for (i, ix) in non_unique_indexes.iter().enumerate() {
+            match &ix.storage {
+                IndexStorage::Compact { anchor } => {
+                    if ix.predicate.is_some() {
+                        for (id, values) in &chunk {
+                            fallback_rem[i].push((*id, values));
+                        }
+                    } else {
+                        let mut pairs = Vec::with_capacity(chunk.len());
+                        for (id, values) in &chunk {
+                            let selected = selected_values(&ix.columns, values);
+                            let (encoded_key, _) = encode_compact_key(ix.ordered, &selected)?;
+                            pairs.push((encoded_key, *id));
+                        }
+                        compact_removals[i] = Some((*anchor, pairs));
+                    }
+                }
+                IndexStorage::Legacy { .. } => {
+                    if ix.predicate.is_some() {
+                        for (id, values) in &chunk {
+                            fallback_rem[i].push((*id, values));
+                        }
+                    } else {
+                        let planned = self.read(|view| {
+                            chunk
+                                .iter()
+                                .map(|(id, values)| plan_index_removal(ix, view, *id, values))
+                                .collect::<Result<Vec<_>>>()
+                        })?;
+                        for ((id, values), opt) in chunk.iter().zip(planned) {
+                            if let Some(rem) = opt {
+                                legacy_simple[i].push(rem);
+                            } else {
+                                fallback_rem[i].push((*id, values));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -588,6 +621,15 @@ impl Database {
                 }
             }
         }
+
+        let compact_unique_source = if unique_indexes
+            .iter()
+            .any(|ix| matches!(ix.storage, IndexStorage::Compact { .. }))
+        {
+            chunk.clone()
+        } else {
+            Vec::new()
+        };
 
         self.mutate(|view, catalog| {
             let cur_table = catalog.table(name)?.clone();
@@ -608,10 +650,22 @@ impl Database {
                     Some(&mut unique_updates)
                 },
             )?;
-            for (ix, rems) in non_unique_indexes.iter().zip(simple_rem) {
+            for (ix, (rems, compact_opt)) in non_unique_indexes
+                .iter()
+                .zip(legacy_simple.into_iter().zip(compact_removals))
+            {
+                if let Some((anchor, mut pairs)) = compact_opt {
+                    if !pairs.is_empty() {
+                        opendb_index::ByteBTree { anchor }.remove_batch(view, &mut pairs)?;
+                    }
+                    continue;
+                }
                 if rems.is_empty() {
                     continue;
                 }
+                let IndexStorage::Legacy { entries, .. } = &ix.storage else {
+                    unreachable!()
+                };
                 let mut by_tree: BTreeMap<PageId, Vec<(i64, RecordId)>> = BTreeMap::new();
                 let mut entry_ids = Vec::with_capacity(rems.len());
                 for (anchor, key, entry) in rems {
@@ -621,12 +675,17 @@ impl Database {
                 for (anchor, targets) in by_tree {
                     (BTree { anchor }).remove_matching_batch(view, &targets)?;
                 }
-                ix.entries.heap().delete_batch(view, &entry_ids)?;
-                let entry_table_id = catalog.table(&ix.entries.schema.name)?.id;
+                entries.heap().delete_batch(view, &entry_ids)?;
+                let entry_table_id = catalog.table(&entries.schema.name)?.id;
                 catalog.record_mutations(view, entry_table_id, entry_ids.len() as u64)?;
             }
-            for ix in unique_indexes {
-                update_unique_entry_targets(view, ix, &unique_updates)?;
+            if !unique_indexes.is_empty() {
+                update_unique_targets(
+                    view,
+                    unique_indexes,
+                    &unique_updates,
+                    &compact_unique_source,
+                )?;
             }
             (BTree { anchor: pk.anchor }).update_matching_batch(view, &pk_updates)?;
             cur_table.heap().delete_batch(view, &row_ids)?;
@@ -1123,22 +1182,64 @@ fn flush_full_hot_window_on_view(
     let mut old_index_pages = Vec::new();
     let mut reset_indexes = Vec::new();
     for ix in non_unique_indexes {
-        collect_index_pages(view, ix, &mut old_index_pages)?;
-        let new_buckets_heap = opendb_row::Heap::create(view, ix.buckets.id)?.root;
-        let new_buckets_pk = BTree::create(view)?.anchor;
-        let new_prefixes_heap = opendb_row::Heap::create(view, ix.prefixes.id)?.root;
-        let new_entries_heap = opendb_row::Heap::create(view, ix.entries.id)?.root;
-        reset_indexes.push((
-            ix,
-            new_buckets_heap,
-            new_buckets_pk,
-            new_prefixes_heap,
-            new_entries_heap,
-        ));
+        match &ix.storage {
+            IndexStorage::Compact { anchor } => {
+                old_index_pages.extend(opendb_index::ByteBTree { anchor: *anchor }.reset(view)?);
+            }
+            IndexStorage::Legacy {
+                buckets,
+                prefixes,
+                entries,
+            } => {
+                collect_index_pages(view, ix, &mut old_index_pages)?;
+                let new_buckets_heap = opendb_row::Heap::create(view, buckets.id)?.root;
+                let new_buckets_pk = BTree::create(view)?.anchor;
+                let new_prefixes_heap = opendb_row::Heap::create(view, prefixes.id)?.root;
+                let new_entries_heap = opendb_row::Heap::create(view, entries.id)?.root;
+                reset_indexes.push((
+                    buckets.id,
+                    prefixes.id,
+                    entries.id,
+                    new_buckets_heap,
+                    new_buckets_pk,
+                    new_prefixes_heap,
+                    new_entries_heap,
+                ));
+            }
+        }
     }
     if !old_heap_pages.is_empty() {
         prune_freed_pending_pages(view.changes, &old_heap_pages, committed_page_count);
         view.free_pages(&old_heap_pages)?;
+    }
+
+    let mut compact_unique_source: Vec<(RecordId, Vec<Value>)> = Vec::new();
+    if unique_indexes
+        .iter()
+        .any(|ix| matches!(ix.storage, IndexStorage::Compact { .. }))
+    {
+        match &input {
+            HotFlushInput::Decoded(rows) => {
+                compact_unique_source.extend(rows.iter().cloned());
+            }
+            HotFlushInput::Raw(rows) => {
+                for r in rows {
+                    compact_unique_source
+                        .push((r.id, crate::decode_table_row(&cur_table, &r.raw)?));
+                }
+            }
+        }
+        match &remainder {
+            HotFlushRemainder::Decoded(rows) => {
+                compact_unique_source.extend(rows.iter().cloned());
+            }
+            HotFlushRemainder::Raw(rows) => {
+                for r in rows {
+                    compact_unique_source
+                        .push((r.id, crate::decode_table_row(&cur_table, &r.raw)?));
+                }
+            }
+        }
     }
 
     let mut pk_updates = Vec::with_capacity((total_flushed + total_tail) as usize);
@@ -1232,23 +1333,26 @@ fn flush_full_hot_window_on_view(
     };
 
     if !unique_indexes.is_empty() {
-        for ix in unique_indexes {
-            update_unique_entry_targets(view, ix, &unique_updates)?;
-        }
+        update_unique_targets(
+            view,
+            unique_indexes,
+            &unique_updates,
+            &compact_unique_source,
+        )?;
     }
 
     (BTree { anchor: pk.anchor }).update_matching_batch(view, &pk_updates)?;
 
-    for (ix, b_heap, b_pk, p_heap, e_heap) in reset_indexes {
-        catalog.reset_table_storage(view, ix.buckets.id, b_heap, Some(b_pk))?;
-        catalog.reset_table_storage(view, ix.prefixes.id, p_heap, None)?;
-        catalog.reset_table_storage(view, ix.entries.id, e_heap, None)?;
-        view.changes.heap_hints.remove(&ix.buckets.id);
-        view.changes.reclaim_hints.remove(&ix.buckets.id);
-        view.changes.heap_hints.remove(&ix.prefixes.id);
-        view.changes.reclaim_hints.remove(&ix.prefixes.id);
-        view.changes.heap_hints.remove(&ix.entries.id);
-        view.changes.reclaim_hints.remove(&ix.entries.id);
+    for (b_id, p_id, e_id, b_heap, b_pk, p_heap, e_heap) in reset_indexes {
+        catalog.reset_table_storage(view, b_id, b_heap, Some(b_pk))?;
+        catalog.reset_table_storage(view, p_id, p_heap, None)?;
+        catalog.reset_table_storage(view, e_id, e_heap, None)?;
+        view.changes.heap_hints.remove(&b_id);
+        view.changes.reclaim_hints.remove(&b_id);
+        view.changes.heap_hints.remove(&p_id);
+        view.changes.reclaim_hints.remove(&p_id);
+        view.changes.heap_hints.remove(&e_id);
+        view.changes.reclaim_hints.remove(&e_id);
     }
 
     let new_root =
@@ -1644,8 +1748,16 @@ fn plan_index_removal(
     target: RecordId,
     values: &[Value],
 ) -> Result<Option<(PageId, i64, RecordId)>> {
+    let IndexStorage::Legacy {
+        buckets,
+        prefixes,
+        entries,
+    } = &index.storage
+    else {
+        return Ok(None);
+    };
     let (prefix, key, full) = index.split(values)?;
-    let Some((_, row)) = index.lookup_prefix(view, &prefix)? else {
+    let Some((_, row)) = lookup_legacy_prefix(view, buckets, prefixes, &prefix)? else {
         return Err(Error::Corrupt("missing index prefix".into()));
     };
     let Value::Integer(root) = row[1] else {
@@ -1660,12 +1772,11 @@ fn plan_index_removal(
     let Some(entry) = tree.get(view, key)? else {
         return Err(Error::Corrupt("index entry missing for live row".into()));
     };
-    let bytes = index
-        .entries
+    let bytes = entries
         .heap()
         .get(view, entry)?
         .ok_or_else(|| Error::Corrupt("index entry missing".into()))?;
-    let erow = crate::decode_table_row(&index.entries, &bytes)?;
+    let erow = crate::decode_table_row(entries, &bytes)?;
     if !matches!(&erow[0], Value::Blob(k) if *k == full) {
         return Err(Error::Corrupt("index removal key mismatch".into()));
     }
@@ -1683,31 +1794,54 @@ fn collect_index_pages(
     ix: &IndexDef,
     out: &mut Vec<PageId>,
 ) -> Result<()> {
-    // Collect promoted B-Tree pages from prefixes table.
-    let mut cursor = ix.prefixes.heap().cursor();
-    loop {
-        let batch = cursor.next_batch(view, 512)?;
-        if batch.is_empty() {
-            break;
+    match &ix.storage {
+        IndexStorage::Compact { anchor } => {
+            out.extend(opendb_index::ByteBTree { anchor: *anchor }.collect_pages(view)?);
+            Ok(())
         }
-        for (_, bytes) in batch {
-            let row = crate::decode_table_row(&ix.prefixes, &bytes)?;
-            if let Value::Integer(root) = row[1]
-                && root >= 2
-            {
-                let tree = BTree {
-                    anchor: root as u64,
-                };
-                out.extend(tree.collect_pages(view)?);
+        IndexStorage::Legacy {
+            buckets,
+            prefixes,
+            entries,
+        } => {
+            let mut cursor = prefixes.heap().cursor();
+            loop {
+                let batch = cursor.next_batch(view, 512)?;
+                if batch.is_empty() {
+                    break;
+                }
+                for (_, bytes) in batch {
+                    let row = crate::decode_table_row(prefixes, &bytes)?;
+                    if let Value::Integer(root) = row[1]
+                        && root >= 2
+                    {
+                        let tree = BTree {
+                            anchor: root as u64,
+                        };
+                        out.extend(tree.collect_pages(view)?);
+                    }
+                }
             }
+            out.extend(buckets.heap().collect_pages(view)?);
+            if let Some(bpk) = &buckets.primary_key {
+                out.extend((BTree { anchor: bpk.anchor }).collect_pages(view)?);
+            }
+            out.extend(prefixes.heap().collect_pages(view)?);
+            out.extend(entries.heap().collect_pages(view)?);
+            Ok(())
         }
     }
-    out.extend(ix.buckets.heap().collect_pages(view)?);
-    if let Some(bpk) = &ix.buckets.primary_key {
-        out.extend((BTree { anchor: bpk.anchor }).collect_pages(view)?);
+}
+
+fn update_unique_targets(
+    view: &mut View<'_>,
+    unique_indexes: &[IndexDef],
+    mapping: &HashMap<(String, RecordId), RecordId>,
+    moved_source: &[(RecordId, Vec<Value>)],
+) -> Result<()> {
+    for ix in unique_indexes {
+        update_unique_entry_targets(view, ix, mapping, moved_source)?;
     }
-    out.extend(ix.prefixes.heap().collect_pages(view)?);
-    out.extend(ix.entries.heap().collect_pages(view)?);
     Ok(())
 }
 
@@ -1715,28 +1849,83 @@ fn update_unique_entry_targets(
     view: &mut View<'_>,
     ix: &IndexDef,
     mapping: &HashMap<(String, RecordId), RecordId>,
+    moved_source: &[(RecordId, Vec<Value>)],
 ) -> Result<()> {
-    let mut cursor = ix.entries.heap().cursor();
-    let mut updates = Vec::new();
-    loop {
-        let batch = cursor.next_batch(view, 512)?;
-        if batch.is_empty() {
-            break;
-        }
-        for (entry_id, bytes) in batch {
-            let mut row = crate::decode_table_row(&ix.entries, &bytes)?;
-            if let Some(old_target) = crate::relational::index::unptr(&row[1])?
-                && let Some(&new_target) = mapping.get(&(String::new(), old_target))
-            {
-                row[1] = crate::relational::index::ptr(Some(new_target));
-                updates.push((entry_id, crate::encode_record(&row)?));
+    match &ix.storage {
+        IndexStorage::Compact { anchor } => {
+            if moved_source.is_empty() {
+                return Ok(());
             }
+            let mut candidates: Vec<((Vec<u8>, RecordId), RecordId)> =
+                Vec::with_capacity(moved_source.len());
+            for (old_id, values) in moved_source {
+                if let Some(&new_id) = mapping.get(&(String::new(), *old_id)) {
+                    let selected = selected_values(&ix.columns, values);
+                    let (encoded_key, _) = encode_compact_key(ix.ordered, &selected)?;
+                    candidates.push(((encoded_key, *old_id), new_id));
+                }
+            }
+            if candidates.is_empty() {
+                return Ok(());
+            }
+            candidates.sort_unstable_by(|a, b| {
+                a.0.0.cmp(&b.0.0).then_with(|| {
+                    a.0.1
+                        .page
+                        .cmp(&b.0.1.page)
+                        .then_with(|| a.0.1.slot.cmp(&b.0.1.slot))
+                        .then_with(|| a.0.1.generation.cmp(&b.0.1.generation))
+                })
+            });
+            let mut to_remove: Vec<(Vec<u8>, RecordId)> =
+                candidates.iter().map(|(kr, _)| kr.clone()).collect();
+            let tree = opendb_index::ByteBTree { anchor: *anchor };
+            let present = tree.remove_batch_present(view, &mut to_remove)?;
+            let mut to_insert = Vec::with_capacity(present.len());
+            let mut c_idx = 0usize;
+            for (k, old_id) in present {
+                while c_idx < candidates.len()
+                    && (
+                        candidates[c_idx].0.0.as_slice(),
+                        candidates[c_idx].0.1.page,
+                        candidates[c_idx].0.1.slot,
+                        candidates[c_idx].0.1.generation,
+                    ) != (k.as_slice(), old_id.page, old_id.slot, old_id.generation)
+                {
+                    c_idx += 1;
+                }
+                if c_idx < candidates.len() {
+                    to_insert.push((k, candidates[c_idx].1));
+                    c_idx += 1;
+                }
+            }
+            tree.insert_batch(view, &mut to_insert)?;
+            Ok(())
+        }
+        IndexStorage::Legacy { entries, .. } => {
+            let mut cursor = entries.heap().cursor();
+            let mut updates = Vec::new();
+            loop {
+                let batch = cursor.next_batch(view, 512)?;
+                if batch.is_empty() {
+                    break;
+                }
+                for (entry_id, bytes) in batch {
+                    let mut row = crate::decode_table_row(entries, &bytes)?;
+                    if let Some(old_target) = crate::relational::index::unptr(&row[1])?
+                        && let Some(&new_target) = mapping.get(&(String::new(), old_target))
+                    {
+                        row[1] = crate::relational::index::ptr(Some(new_target));
+                        updates.push((entry_id, crate::encode_record(&row)?));
+                    }
+                }
+            }
+            for (entry_id, bytes) in updates {
+                entries.heap().update(view, entry_id, &bytes)?;
+            }
+            Ok(())
         }
     }
-    for (entry_id, bytes) in updates {
-        ix.entries.heap().update(view, entry_id, &bytes)?;
-    }
-    Ok(())
 }
 
 /// Apply deletions on cold segments, updating deletion vectors, dropping empty

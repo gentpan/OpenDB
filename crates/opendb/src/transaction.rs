@@ -495,16 +495,42 @@ impl View<'_> {
         }
     }
 }
+pub(crate) fn is_compact_index_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        opendb_index::BYTE_LEAF_KIND
+            | opendb_index::BYTE_INTERNAL_KIND
+            | opendb_index::BYTE_ANCHOR_KIND
+    )
+}
+
+pub(crate) fn check_page_kind_feature(features: u64, kind: u16) -> Result<()> {
+    if kind == opendb_row::OVERFLOW_PAGE_KIND && features & 128 == 0 {
+        return Err(Error::Corrupt(
+            "overflow page without required file feature".into(),
+        ));
+    }
+    if is_compact_index_kind(kind) && features & 4096 == 0 {
+        return Err(Error::Corrupt(
+            "compact index page without required file feature".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl PageStore for View<'_> {
     fn verifies_page_checksums(&self) -> bool {
         self.storage.verifies_page_checksums()
     }
     fn read_scan_page(&mut self, id: PageId) -> Result<Page> {
         self.check_id(id)?;
-        if let Some(page) = self.changes.pages.get(&id) {
-            return Ok(page.as_ref().clone());
-        }
-        self.storage.read_scan_page(id)
+        let page = if let Some(page) = self.changes.pages.get(&id) {
+            page.as_ref().clone()
+        } else {
+            self.storage.read_scan_page(id)?
+        };
+        check_page_kind_feature(self.changes.features, page.kind)?;
+        Ok(page)
     }
     fn read_pages_batch(&mut self, ids: &[PageId]) -> Result<Vec<Page>> {
         if ids.is_empty() {
@@ -513,34 +539,44 @@ impl PageStore for View<'_> {
         for &id in ids {
             self.check_id(id)?;
         }
-        if self.changes.pages.is_empty()
+        let out = if self.changes.pages.is_empty()
             || ids.iter().all(|id| !self.changes.pages.contains_key(id))
         {
-            return self.storage.read_pages_batch(ids);
-        }
-        let mut out = Vec::with_capacity(ids.len());
-        let mut i = 0usize;
-        while i < ids.len() {
-            if let Some(page) = self.changes.pages.get(&ids[i]) {
-                out.push(page.as_ref().clone());
-                i += 1;
-            } else {
-                let start = i;
-                i += 1;
-                while i < ids.len() && !self.changes.pages.contains_key(&ids[i]) {
+            self.storage.read_pages_batch(ids)?
+        } else {
+            let mut out = Vec::with_capacity(ids.len());
+            let mut i = 0usize;
+            while i < ids.len() {
+                if let Some(page) = self.changes.pages.get(&ids[i]) {
+                    out.push(page.as_ref().clone());
                     i += 1;
+                } else {
+                    let start = i;
+                    i += 1;
+                    while i < ids.len() && !self.changes.pages.contains_key(&ids[i]) {
+                        i += 1;
+                    }
+                    out.extend(self.storage.read_pages_batch(&ids[start..i])?);
                 }
-                out.extend(self.storage.read_pages_batch(&ids[start..i])?);
             }
+            out
+        };
+        for page in &out {
+            check_page_kind_feature(self.changes.features, page.kind)?;
         }
         Ok(out)
     }
     fn with_page<R>(&mut self, id: PageId, visitor: impl FnOnce(&Page) -> Result<R>) -> Result<R> {
         self.check_id(id)?;
+        let features = self.changes.features;
         if let Some(page) = self.changes.pages.get(&id) {
+            check_page_kind_feature(features, page.kind)?;
             return visitor(page);
         }
-        self.storage.with_page(id, visitor)
+        self.storage.with_page(id, |page| {
+            check_page_kind_feature(features, page.kind)?;
+            visitor(page)
+        })
     }
     fn with_point_page<R>(
         &mut self,
@@ -548,15 +584,13 @@ impl PageStore for View<'_> {
         visitor: impl FnOnce(u16, &[u8]) -> Result<R>,
     ) -> Result<R> {
         self.check_id(id)?;
+        let features = self.changes.features;
         if let Some(page) = self.changes.pages.get(&id) {
+            check_page_kind_feature(features, page.kind)?;
             return visitor(page.kind, &page.payload);
         }
         self.storage.with_point_page(id, |kind, payload| {
-            if kind == opendb_row::OVERFLOW_PAGE_KIND && self.changes.features & 128 == 0 {
-                return Err(Error::Corrupt(
-                    "overflow page without required file feature".into(),
-                ));
-            }
+            check_page_kind_feature(features, kind)?;
             visitor(kind, payload)
         })
     }
@@ -567,11 +601,7 @@ impl PageStore for View<'_> {
         } else {
             self.storage.read_point_page(id)?
         };
-        if page.kind == opendb_row::OVERFLOW_PAGE_KIND && self.changes.features & 128 == 0 {
-            return Err(Error::Corrupt(
-                "overflow page without required file feature".into(),
-            ));
-        }
+        check_page_kind_feature(self.changes.features, page.kind)?;
         Ok(page)
     }
     fn read_page(&mut self, id: PageId) -> Result<Page> {
@@ -581,11 +611,7 @@ impl PageStore for View<'_> {
         } else {
             self.storage.read_page(id)?
         };
-        if page.kind == opendb_row::OVERFLOW_PAGE_KIND && self.changes.features & 128 == 0 {
-            return Err(Error::Corrupt(
-                "overflow page without required file feature".into(),
-            ));
-        }
+        check_page_kind_feature(self.changes.features, page.kind)?;
         Ok(page)
     }
     fn write_page(&mut self, page: &Page) -> Result<()> {
@@ -626,6 +652,9 @@ impl PageStore for View<'_> {
         }
         if page.kind == opendb_row::OVERFLOW_PAGE_KIND {
             self.changes.features |= 128;
+        }
+        if is_compact_index_kind(page.kind) {
+            self.changes.features |= 4096;
         }
         // CMD2/CMD3 require the LZ4 column-segment reader, atomically with their pages.
         if page.kind == 7
