@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -53,6 +54,10 @@ def source_files():
                     continue
                 if path.suffix.lower() in SOURCE_SUFFIXES or name in LICENSE_NAMES:
                     paths.add(path)
+    for csum in sorted((ROOT / "vendor/registry").glob("*/.cargo-checksum.json")):
+        paths.add(csum)
+        for rel in json.loads(csum.read_text()).get("files", {}):
+            paths.add(csum.parent / rel)
     return {path.relative_to(ROOT).as_posix(): path for path in sorted(paths)}
 
 
