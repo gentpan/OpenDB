@@ -458,3 +458,161 @@ fn next_stream_batch_emits_columnar_over_analytics_with_offset_limit_and_budget_
     let first = tight.next_stream_batch().unwrap().unwrap();
     assert!(matches!(first, StreamBatch::Rows(r) if r.len() <= 4));
 }
+
+#[test]
+fn analytics_wave_stream_and_aggregate_scale_with_tight_memory_budget() {
+    let f = Fixture::new();
+    let mut db = Database::create(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE items(id BIGINT PRIMARY KEY, tag TEXT NOT NULL, score INTEGER NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    let stmt = db.prepare("INSERT INTO items VALUES (?,?,?)").unwrap();
+    let mut next_id = 0i64;
+    for _seg in 0..12 {
+        db.begin().unwrap();
+        for _ in 0..50 {
+            db.execute_prepared(
+                &stmt,
+                &[
+                    Value::Integer(next_id),
+                    Value::Text(format!("tag-{}", next_id % 5)),
+                    Value::Integer(next_id % 13),
+                ],
+            )
+            .unwrap();
+            next_id += 1;
+        }
+        db.commit().unwrap();
+        db.compact_analytics("items").unwrap();
+    }
+    // Add an uncompacted hot tail as well.
+    db.begin().unwrap();
+    for _ in 0..25 {
+        db.execute_prepared(
+            &stmt,
+            &[
+                Value::Integer(next_id),
+                Value::Text(format!("tag-{}", next_id % 5)),
+                Value::Integer(next_id % 13),
+            ],
+        )
+        .unwrap();
+        next_id += 1;
+    }
+    db.commit().unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    // Reopen so mmap committed store + >= 12 cold segments + hot tail are exercised.
+    let mut db = Database::open(&f.0).unwrap();
+    let meta = db
+        .tables()
+        .find(|t| t.schema.name == "items")
+        .unwrap()
+        .analytics
+        .unwrap();
+    let dir = db.read_page(meta.manifest_root).unwrap();
+    let leaf_id = u64::from_le_bytes(dir.payload[24..32].try_into().unwrap());
+    let leaf = db.read_page(leaf_id).unwrap();
+    let seg_count = u16::from_le_bytes(leaf.payload[12..14].try_into().unwrap());
+    assert!(
+        seg_count >= 12,
+        "expected >= 12 cold segments, got {seg_count}"
+    );
+
+    // Dense full scan across 12 cold segments + hot tail with tight stream memory budget.
+    let dense_stream = db
+        .stream_sql(
+            "SELECT id, tag FROM items",
+            &[],
+            options(128, 4 * 1024 * 1024, 512),
+        )
+        .unwrap();
+    assert!(matches!(
+        dense_stream.access_path(),
+        AccessPath::Analytics { .. }
+    ));
+    let mut dense_ids: Vec<i64> = collect(dense_stream)
+        .into_iter()
+        .map(|row| match row[0] {
+            Value::Integer(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    dense_ids.sort_unstable();
+    assert_eq!(dense_ids, (0..625).collect::<Vec<_>>());
+
+    // Exercise the non-mmap fallback wave path via a pending transaction page change.
+    db.begin().unwrap();
+    db.execute(
+        "INSERT INTO items VALUES (?,?,?)",
+        &[
+            Value::Integer(625),
+            Value::Text("tag-0".into()),
+            Value::Integer(5),
+        ],
+    )
+    .unwrap();
+    let tx_stream = db
+        .stream_sql(
+            "SELECT id FROM items WHERE id >= 600",
+            &[],
+            options(64, 4 * 1024 * 1024, 256),
+        )
+        .unwrap();
+    let mut tx_ids: Vec<i64> = collect(tx_stream)
+        .into_iter()
+        .map(|row| match row[0] {
+            Value::Integer(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    tx_ids.sort_unstable();
+    assert_eq!(tx_ids, (600..=625).collect::<Vec<_>>());
+    db.rollback().unwrap();
+
+    // Sparse filtered scan skipping early cold segments, then matching later segments + hot tail.
+    let sparse_expected = db
+        .execute("SELECT id, score FROM items WHERE id >= 550", &[])
+        .unwrap()
+        .rows;
+    let sparse_stream = db
+        .stream_sql(
+            "SELECT id, score FROM items WHERE id >= 550",
+            &[],
+            options(64, 4 * 1024 * 1024, 256),
+        )
+        .unwrap();
+    let mut sparse_actual = collect(sparse_stream);
+    sparse_actual.sort_by_key(|row| match row[0] {
+        Value::Integer(v) => v,
+        _ => unreachable!(),
+    });
+    assert_eq!(sparse_actual.len(), 75);
+    assert_eq!(sparse_actual, sparse_expected);
+
+    // Tight-budget parallel hash aggregation over >= 8 cold segments matches full result.
+    let agg_expected = db
+        .execute(
+            "SELECT tag, COUNT(*), SUM(score) FROM items GROUP BY tag ORDER BY tag",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    let agg_actual = db
+        .execute_with_options(
+            "SELECT tag, COUNT(*), SUM(score) FROM items GROUP BY tag ORDER BY tag",
+            &[],
+            QueryOptions {
+                memory_budget: 8 * 1024 * 1024,
+                max_buffered_rows: 1000,
+            },
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(agg_actual, agg_expected);
+
+    db.check().unwrap();
+}

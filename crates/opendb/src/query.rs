@@ -2495,10 +2495,17 @@ fn run_analytics_agg_workers(
     parallel_flat_count_topk: Option<(usize, &[(u8, bool)])>,
     sort_unsorted_flat_rows: bool,
 ) -> Result<Option<Vec<Vec<Value>>>> {
+    let max_workers = if options.memory_budget <= 32 * 1024 * 1024 {
+        2
+    } else if options.memory_budget <= 64 * 1024 * 1024 {
+        4
+    } else {
+        8
+    };
     let workers = if segments.len() >= 8 {
         std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(16)
+            .min(max_workers)
             .min(segments.len() / 2)
             .max(1)
     } else {

@@ -191,6 +191,8 @@ struct AnalyticsWaveState {
     segments: query::CandidateSegments,
     cursor: usize,
     next_wave_len: usize,
+    max_wave_bytes: usize,
+    max_dense_wave: usize,
     ready: std::collections::VecDeque<query::LoadedSegmentBatch>,
     out_mask: Vec<bool>,
 }
@@ -617,6 +619,7 @@ impl RowScan {
         &mut self,
         view: &mut View<'_>,
         plan: &BoundQuery,
+        memory_budget: usize,
         token: Option<&CancellationToken>,
     ) -> Result<bool> {
         self.batch = None;
@@ -632,13 +635,18 @@ impl RowScan {
                     query::analytics_candidate_segments(plan, view, root, revision)?.filter_live();
                 if segments.len() >= 8 {
                     let out_mask = query::required_output_columns(plan);
+                    let max_wave_bytes =
+                        (memory_budget / 2).clamp(4 * 1024 * 1024, 32 * 1024 * 1024);
                     let workers = std::thread::available_parallelism()
                         .map_or(1, usize::from)
-                        .clamp(1, 16);
+                        .clamp(1, 8);
+                    let max_dense_wave = workers.clamp(1, 4);
                     self.wave = Some(AnalyticsWaveState {
                         segments,
                         cursor: 0,
-                        next_wave_len: (workers * 4).clamp(32, 64),
+                        next_wave_len: max_dense_wave,
+                        max_wave_bytes,
+                        max_dense_wave,
                         ready: std::collections::VecDeque::new(),
                         out_mask,
                     });
@@ -656,12 +664,13 @@ impl RowScan {
                 }
                 let workers = std::thread::available_parallelism()
                     .map_or(1, usize::from)
-                    .clamp(1, 16);
+                    .clamp(1, 8);
                 let wave_len = wave.next_wave_len.min(wave.segments.len() - wave.cursor);
                 let wave_start = wave.cursor;
                 wave.cursor += wave_len;
                 let active_workers = workers.min(wave_len).max(1);
-                let mut wave_matched_rows = 0usize;
+                let mut wave_matched_segs = 0usize;
+                let mut wave_retained_bytes = 0usize;
 
                 if view.changes.pages.is_empty()
                     && let Some(mmap_store) = view.storage.committed_mmap_store()
@@ -745,10 +754,9 @@ impl RowScan {
                         if let Some(res) = slot.lock().expect("wave slot mutex").take()
                             && let Some(found) = res?
                         {
-                            wave_matched_rows += match &found.2 {
-                                query::BatchSelection::Selected(sel) => sel.len(),
-                                _ => found.0.row_count(),
-                            };
+                            wave_matched_segs += 1;
+                            wave_retained_bytes =
+                                wave_retained_bytes.saturating_add(found.0.retained_bytes());
                             wave.ready.push_back(found);
                         }
                     }
@@ -815,18 +823,18 @@ impl RowScan {
                         if let Some(res) = slot.into_inner().expect("wave slot mutex")
                             && let Some(found) = res?
                         {
-                            wave_matched_rows += match &found.2 {
-                                query::BatchSelection::Selected(sel) => sel.len(),
-                                _ => found.0.row_count(),
-                            };
+                            wave_matched_segs += 1;
+                            wave_retained_bytes =
+                                wave_retained_bytes.saturating_add(found.0.retained_bytes());
                             wave.ready.push_back(found);
                         }
                     }
                 }
-                wave.next_wave_len = if plan.predicate.is_some() && wave_matched_rows <= 1024 {
-                    (wave_len * 2).clamp(32, 128)
-                } else {
-                    64
+                wave.next_wave_len = match wave_retained_bytes.checked_div(wave_matched_segs) {
+                    None => (wave_len * 2).clamp(wave.max_dense_wave, 32),
+                    Some(avg_seg_bytes) => {
+                        (wave.max_wave_bytes / avg_seg_bytes.max(1)).clamp(1, wave.max_dense_wave)
+                    }
                 };
             }
             if let Some((batch, deleted, selection)) = wave.ready.pop_front() {
@@ -865,7 +873,12 @@ impl RowScan {
             let avail = self.available();
             if self.position >= avail {
                 options.cancellation.check()?;
-                if !self.load_next_source_batch(view, plan, Some(&options.cancellation))? {
+                if !self.load_next_source_batch(
+                    view,
+                    plan,
+                    options.query.memory_budget,
+                    Some(&options.cancellation),
+                )? {
                     return Ok((None, true));
                 }
                 continue;
@@ -929,7 +942,12 @@ impl RowScan {
             }
             let avail = self.available();
             if self.position >= avail {
-                if !self.load_next_source_batch(view, plan, Some(&options.cancellation))? {
+                if !self.load_next_source_batch(
+                    view,
+                    plan,
+                    options.query.memory_budget,
+                    Some(&options.cancellation),
+                )? {
                     return Ok((output, true));
                 }
                 continue;
