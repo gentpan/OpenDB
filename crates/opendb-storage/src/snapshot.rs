@@ -6,6 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 const MAX_RETAINED_PAGES: usize = 65536;
+const MAX_READ_SNAPSHOTS: usize = 64;
 pub(crate) struct ReadView {
     limit: u64,
     pub(crate) pages: RwLock<BTreeMap<PageId, Arc<Page>>>,
@@ -32,7 +33,7 @@ impl Storage {
         }
         if let Some(mem) = &self.memory {
             self.readers.retain(|v| v.strong_count() > 0);
-            if self.readers.len() >= 8 {
+            if self.readers.len() >= MAX_READ_SNAPSHOTS {
                 return Err(Error::Invalid("too many read snapshots".into()));
             }
             let view = Arc::new(ReadView {
@@ -63,7 +64,7 @@ impl Storage {
         #[cfg(any(unix, windows))]
         {
             self.readers.retain(|v| v.strong_count() > 0);
-            if self.readers.len() >= 8 {
+            if self.readers.len() >= MAX_READ_SNAPSHOTS {
                 return Err(Error::Invalid("too many read snapshots".into()));
             }
             if self.cipher.is_none() && self.mmap.is_none() {
@@ -261,5 +262,33 @@ mod tests {
         assert_eq!(current.read_page(ids[4]).unwrap().payload, vec![2]);
         drop(current);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn supports_many_concurrent_read_snapshots_on_file_storage() {
+        let path =
+            std::env::temp_dir().join(format!("opendb-many-snapshots-{}.odb", std::process::id()));
+        let wal = format!("{}-wal", path.display());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+
+        let mut writer = Storage::create(&path, 4).unwrap();
+        let id = writer.allocate_page().unwrap();
+        writer
+            .write_page(&Page::new(id, 90, vec![7, 8, 9]).unwrap())
+            .unwrap();
+        writer.sync().unwrap();
+
+        let mut snapshots = Vec::new();
+        for _ in 0..16 {
+            snapshots.push(writer.read_snapshot().unwrap());
+        }
+        for snap in &mut snapshots {
+            assert_eq!(snap.read_page(id).unwrap().payload, vec![7, 8, 9]);
+        }
+        drop(snapshots);
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
     }
 }

@@ -161,6 +161,7 @@ impl Drop for ReadOnlyMmap {
 pub(crate) struct ReadOnlyMmap;
 
 #[cfg(not(all(unix, target_pointer_width = "64")))]
+#[allow(dead_code)]
 impl ReadOnlyMmap {
     pub(crate) fn map_committed(_file: &File, _page_count: u64) -> Option<Self> {
         None

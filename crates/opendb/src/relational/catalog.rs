@@ -17,6 +17,8 @@ impl Engine<'_> {
                 | "opendb_sequences"
                 | "opendb_databases"
                 | "opendb_info"
+                | "opendb_storage_stats"
+                | "opendb_table_stats"
         ) {
             return Ok(None);
         }
@@ -179,6 +181,67 @@ impl Engine<'_> {
                     ("name", DataType::Text),
                     ("type", DataType::Text),
                     ("path", DataType::Text),
+                ]
+            }
+            "opendb_storage_stats" => {
+                if !args.is_empty() {
+                    return Err(Error::Invalid(
+                        "opendb_storage_stats takes no arguments".into(),
+                    ));
+                }
+                let s = self.db.storage_summary()?;
+                let page_size = s.page_size as u64;
+                rows.push(self.budget.row(vec![
+                    Value::Integer(page_size as i64),
+                    Value::Integer(s.page_count as i64),
+                    Value::Integer(s.page_count.saturating_mul(page_size) as i64),
+                    Value::Integer(s.wal_bytes as i64),
+                    Value::Integer(s.freelist_pages as i64),
+                    Value::Integer(s.freelist_pages.saturating_mul(page_size) as i64),
+                ])?);
+                vec![
+                    ("page_size", DataType::Integer),
+                    ("page_count", DataType::Integer),
+                    ("total_bytes", DataType::Integer),
+                    ("wal_bytes", DataType::Integer),
+                    ("freelist_pages", DataType::Integer),
+                    ("freelist_bytes", DataType::Integer),
+                ]
+            }
+            "opendb_table_stats" => {
+                if !args.is_empty() {
+                    return Err(Error::Invalid(
+                        "opendb_table_stats takes no arguments".into(),
+                    ));
+                }
+                let s = self.db.storage_stats()?;
+                let page_size = s.page_size as u64;
+                for t in s.tables {
+                    let total_pages = t.heap_pages
+                        + t.overflow_pages
+                        + t.pk_pages
+                        + t.analytics_pages
+                        + t.secondary_index_pages;
+                    rows.push(self.budget.row(vec![
+                        Value::Text(t.name),
+                        Value::Integer(total_pages as i64),
+                        Value::Integer(total_pages.saturating_mul(page_size) as i64),
+                        Value::Integer(t.heap_pages as i64),
+                        Value::Integer(t.overflow_pages as i64),
+                        Value::Integer(t.pk_pages as i64),
+                        Value::Integer(t.analytics_pages as i64),
+                        Value::Integer(t.secondary_index_pages as i64),
+                    ])?);
+                }
+                vec![
+                    ("name", DataType::Text),
+                    ("total_pages", DataType::Integer),
+                    ("total_bytes", DataType::Integer),
+                    ("heap_pages", DataType::Integer),
+                    ("overflow_pages", DataType::Integer),
+                    ("pk_pages", DataType::Integer),
+                    ("analytics_pages", DataType::Integer),
+                    ("secondary_index_pages", DataType::Integer),
                 ]
             }
             _ => {

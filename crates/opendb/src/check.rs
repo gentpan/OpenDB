@@ -5,6 +5,15 @@ use crate::{
 };
 use std::{collections::BTreeMap, ops::Bound};
 
+/// Lightweight whole-database storage metrics for runtime `opendb_storage_stats()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageSummary {
+    pub page_size: usize,
+    pub page_count: u64,
+    pub wal_bytes: usize,
+    pub freelist_pages: u64,
+}
+
 /// Per-table page breakdown returned by [`Database::storage_stats`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableStorageStats {
@@ -396,6 +405,31 @@ impl Database {
             }
             cancellation.check()?;
             Ok(page_count - 2)
+        })
+    }
+
+    /// Collects lightweight storage totals and freelist headroom in O(freelist) without scanning data pages.
+    pub fn storage_summary(&mut self) -> Result<StorageSummary> {
+        self.materialize_tx_staging()?;
+        let wal_bytes = self.storage.wal_bytes();
+        let freelist_root = self.active_catalog().freelist_root();
+        self.read(|view| {
+            let page_count = view.changes.page_count;
+            let mut backend = if view.changes.pages.is_empty()
+                && let Some(mmap) = view.storage.committed_mmap_store()
+            {
+                ReadBackend::Mmap(mmap)
+            } else {
+                ReadBackend::View(view)
+            };
+            let freed_pages =
+                crate::freelist::collect_all(&mut backend, freelist_root, page_count)?;
+            Ok(StorageSummary {
+                page_size: PAGE_SIZE,
+                page_count,
+                wal_bytes,
+                freelist_pages: freed_pages.len() as u64,
+            })
         })
     }
 

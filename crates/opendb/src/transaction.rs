@@ -141,7 +141,7 @@ pub(crate) struct View<'a> {
     pub changes: &'a mut Changes,
     pub columns: &'a mut crate::column_cache::ColumnCache,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod lookup;
 
 pub(crate) enum AnalyticsStage1 {

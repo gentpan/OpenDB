@@ -347,4 +347,54 @@ fn storage_stats_and_multi_index_check_cover_heap_overflow_and_indexes() {
     db.check().unwrap();
     let after_del = db.storage_stats().unwrap();
     assert!(after_del.freelist_pages >= 20);
+
+    let summary_rows = db
+        .execute(
+            "SELECT page_size, page_count, total_bytes, wal_bytes, freelist_pages, freelist_bytes FROM opendb_storage_stats()",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(summary_rows.len(), 1);
+    assert_eq!(
+        summary_rows[0],
+        vec![
+            Value::Integer(after_del.page_size as i64),
+            Value::Integer(after_del.page_count as i64),
+            Value::Integer((after_del.page_count * after_del.page_size as u64) as i64),
+            Value::Integer(after_del.wal_bytes as i64),
+            Value::Integer(after_del.freelist_pages as i64),
+            Value::Integer((after_del.freelist_pages * after_del.page_size as u64) as i64),
+        ]
+    );
+
+    let tbl_rows = db
+        .execute(
+            "SELECT name, total_pages, heap_pages, overflow_pages, pk_pages, analytics_pages, secondary_index_pages FROM opendb_table_stats() WHERE name = 'items'",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    let items_after = after_del
+        .tables
+        .iter()
+        .find(|t| t.name == "items")
+        .expect("items table stats after delete");
+    let items_total = items_after.heap_pages
+        + items_after.overflow_pages
+        + items_after.pk_pages
+        + items_after.analytics_pages
+        + items_after.secondary_index_pages;
+    assert_eq!(
+        tbl_rows,
+        vec![vec![
+            Value::Text("items".into()),
+            Value::Integer(items_total as i64),
+            Value::Integer(items_after.heap_pages as i64),
+            Value::Integer(items_after.overflow_pages as i64),
+            Value::Integer(items_after.pk_pages as i64),
+            Value::Integer(items_after.analytics_pages as i64),
+            Value::Integer(items_after.secondary_index_pages as i64),
+        ]]
+    );
 }

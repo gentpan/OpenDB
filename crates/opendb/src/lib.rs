@@ -2,7 +2,7 @@
 mod analytics;
 mod backup;
 mod check;
-pub use check::{StorageStats, TableStorageStats};
+pub use check::{StorageStats, StorageSummary, TableStorageStats};
 mod column_cache;
 mod freelist;
 mod hybrid;
