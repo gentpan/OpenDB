@@ -840,9 +840,25 @@ fn vacuum_analytics_table_with_indexes_avoids_freelist_bloat() {
     let mut db = Database::create(&db_path).unwrap();
 
     db.execute(
+        "CREATE TABLE sites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain TEXT NOT NULL UNIQUE
+        )",
+        &[],
+    )
+    .unwrap();
+    for s in 1..=4i64 {
+        db.execute(
+            "INSERT INTO sites(id, domain) VALUES (?, ?)",
+            &[Value::Integer(s), Value::Text(format!("site-{s}.example"))],
+        )
+        .unwrap();
+    }
+
+    db.execute(
         "CREATE TABLE events (
-            id INTEGER PRIMARY KEY,
-            site_id INTEGER NOT NULL,
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
             ts INTEGER NOT NULL,
             source_id TEXT NOT NULL,
             payload TEXT NOT NULL
@@ -900,8 +916,8 @@ fn vacuum_analytics_table_with_indexes_avoids_freelist_bloat() {
     );
     let stats = db.storage_stats().unwrap();
     assert!(
-        stats.freelist_pages * 5 < stats.page_count,
-        "expected freelist < 20% after vacuum, got freelist={} page_count={}",
+        stats.freelist_pages <= 16 && stats.freelist_pages * 5 < stats.page_count,
+        "expected minimal freelist after direct cold vacuum, got freelist={} page_count={}",
         stats.freelist_pages,
         stats.page_count
     );

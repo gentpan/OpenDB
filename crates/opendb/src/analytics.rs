@@ -891,8 +891,9 @@ impl Database {
             let mut engine =
                 Engine::new(self, &[], QueryOptions::default(), CancellationToken::new());
             let rules = engine.rules(table_name)?;
+            // `VACUUM` streams from a committed source in topological parent-first order,
+            // so parent rows already exist for FK references on child analytics tables.
             let rules_ok = rules.checks.is_empty()
-                && rules.foreign.is_empty()
                 && rules.unique.iter().all(|u| {
                     u.predicate.is_none() && u.columns.len() == 1 && u.columns[0] == pk_col
                 });
