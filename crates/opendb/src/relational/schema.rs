@@ -798,13 +798,21 @@ impl Engine<'_> {
                 for (id, row) in rewritten {
                     budget.step()?;
                     let encoded = crate::encode_record(&row.values)?;
-                    match table.heap().update(view, id, &encoded) {
-                        Ok(()) => {}
+                    match table.heap().update_returning_freed(view, id, &encoded) {
+                        Ok(freed) => {
+                            if !freed.is_empty() {
+                                view.free_pages(&freed)?;
+                            }
+                        }
                         Err(Error::Invalid(message))
                             if message == "record growth exceeds page capacity" =>
                         {
-                            if !table.heap().delete(view, id)? {
+                            let (deleted, freed) = table.heap().delete_returning_freed(view, id)?;
+                            if !deleted {
                                 return Err(Error::Corrupt("missing migration row".into()));
+                            }
+                            if !freed.is_empty() {
+                                view.free_pages(&freed)?;
                             }
                             let replacement = table.heap().insert(view, &encoded)?;
                             if let Some(pk) = &table.primary_key {
@@ -2121,8 +2129,12 @@ impl Database {
                 None
             };
             let encoded = crate::encode_record(values)?;
-            if !table.heap().delete(view, id)? {
+            let (deleted, freed) = table.heap().delete_returning_freed(view, id)?;
+            if !deleted {
                 return Err(Error::Corrupt("SQL update missing record".into()));
+            }
+            if !freed.is_empty() {
+                view.free_pages(&freed)?;
             }
             let replacement = table.heap().insert(view, &encoded)?;
             if let Some((tree, old_key, new_key)) = keys {

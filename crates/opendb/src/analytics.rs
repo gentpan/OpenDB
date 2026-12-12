@@ -675,7 +675,12 @@ impl Database {
                 for (anchor, targets) in by_tree {
                     (BTree { anchor }).remove_matching_batch(view, &targets)?;
                 }
-                entries.heap().delete_batch(view, &entry_ids)?;
+                let (_, freed) = entries
+                    .heap()
+                    .delete_batch_returning_freed(view, &entry_ids)?;
+                if !freed.is_empty() {
+                    view.free_pages(&freed)?;
+                }
                 let entry_table_id = catalog.table(&entries.schema.name)?.id;
                 catalog.record_mutations(view, entry_table_id, entry_ids.len() as u64)?;
             }
@@ -688,7 +693,12 @@ impl Database {
                 )?;
             }
             (BTree { anchor: pk.anchor }).update_matching_batch(view, &pk_updates)?;
-            cur_table.heap().delete_batch(view, &row_ids)?;
+            let (_, freed) = cur_table
+                .heap()
+                .delete_batch_returning_freed(view, &row_ids)?;
+            if !freed.is_empty() {
+                view.free_pages(&freed)?;
+            }
 
             meta.manifest_root = AnalyticsManifest::append_segments_tail(
                 view,
@@ -1921,7 +1931,12 @@ fn update_unique_entry_targets(
                 }
             }
             for (entry_id, bytes) in updates {
-                entries.heap().update(view, entry_id, &bytes)?;
+                let freed = entries
+                    .heap()
+                    .update_returning_freed(view, entry_id, &bytes)?;
+                if !freed.is_empty() {
+                    view.free_pages(&freed)?;
+                }
             }
             Ok(())
         }

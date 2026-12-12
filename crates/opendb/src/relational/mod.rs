@@ -74,7 +74,14 @@ impl Budget {
     }
     fn charge(&self, bytes: usize) -> Result<Charge> {
         let limit = if self.spill_enabled {
-            self.spill_max_bytes.max(self.options.memory_budget)
+            let ram_cap = self
+                .options
+                .memory_budget
+                .saturating_mul(4)
+                .clamp(16 * 1024 * 1024, 256 * 1024 * 1024);
+            self.spill_max_bytes
+                .min(ram_cap)
+                .max(self.options.memory_budget)
         } else {
             self.options.memory_budget
         };
@@ -459,5 +466,31 @@ impl Database {
         }
         self.fast_insert_cache.insert(key, eligible);
         Ok(eligible)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_budget_decouples_in_memory_charge_limit_from_disk_spill_limit() {
+        let budget = Budget {
+            live: Arc::new(AtomicUsize::new(0)),
+            steps: Arc::new(AtomicU64::new(0)),
+            options: QueryOptions {
+                memory_budget: 16 * 1024 * 1024,
+                max_buffered_rows: 100_000,
+            },
+            spill_enabled: true,
+            spill_max_bytes: 2 * 1024 * 1024 * 1024,
+            cancellation: CancellationToken::new(),
+        };
+        let first = budget.charge(64 * 1024 * 1024).unwrap();
+        assert!(
+            budget.charge(1).is_err(),
+            "in-memory charge must be capped at ram_cap (64 MiB), not spill_max_bytes (2 GiB)"
+        );
+        drop(first);
     }
 }

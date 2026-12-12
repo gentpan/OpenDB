@@ -198,7 +198,12 @@ impl Engine<'_> {
                             for (anchor, targets) in by_tree {
                                 (BTree { anchor }).remove_matching_batch(view, &targets)?;
                             }
-                            let deleted_entries = entries.heap().delete_batch(view, &entry_ids)?;
+                            let (deleted_entries, freed_entries) = entries
+                                .heap()
+                                .delete_batch_returning_freed(view, &entry_ids)?;
+                            if !freed_entries.is_empty() {
+                                view.free_pages(&freed_entries)?;
+                            }
                             if deleted_entries != entry_ids.len() {
                                 return Err(err("index entry already deleted"));
                             }
@@ -238,7 +243,11 @@ impl Engine<'_> {
                 if let Some(pk) = &table.primary_key {
                     (BTree { anchor: pk.anchor }).remove_matching_batch(view, &pk_pairs)?;
                 }
-                let deleted_rows = table.heap().delete_batch(view, &row_ids)?;
+                let (deleted_rows, freed_rows) =
+                    table.heap().delete_batch_returning_freed(view, &row_ids)?;
+                if !freed_rows.is_empty() {
+                    view.free_pages(&freed_rows)?;
+                }
                 if deleted_rows != row_ids.len() {
                     return Err(err("missing batch DELETE row"));
                 }

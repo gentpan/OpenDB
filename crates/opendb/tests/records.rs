@@ -197,3 +197,91 @@ fn typed_values_preserve_binary_unicode_and_float_bits() {
         panic!("float expected");
     }
 }
+
+#[test]
+fn repeated_overflow_updates_and_deletes_reclaim_pages() {
+    let f = Fixture::new();
+    let mut db = Database::create(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        &[],
+    )
+    .unwrap();
+
+    let payload = |step: usize| -> String { format!("{step:04}:{}", "z".repeat(16 * 1024)) };
+
+    // Initial large overflow row (~16 KiB -> 5 overflow pages).
+    db.execute(
+        "INSERT INTO settings(key, value) VALUES(?, ?)",
+        &[Value::Text("cnip_stats".into()), Value::Text(payload(0))],
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+    let pages_initial = db.info().page_count;
+
+    // 200 autocommit ON CONFLICT DO UPDATE updates must reuse freed overflow pages.
+    for i in 1..=200usize {
+        db.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            &[Value::Text("cnip_stats".into()), Value::Text(payload(i))],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        db.execute("SELECT value FROM settings WHERE key='cnip_stats'", &[])
+            .unwrap()
+            .rows,
+        vec![vec![Value::Text(payload(200))]]
+    );
+    let pages_after_upsert = db.info().page_count;
+    assert!(
+        pages_after_upsert <= pages_initial + 32,
+        "overflow upsert leaked pages: initial={pages_initial}, after={pages_after_upsert}"
+    );
+
+    // Explicit transaction UPDATE + DELETE + re-INSERT cycles must also reclaim overflow chains.
+    for i in 201..=230usize {
+        db.begin().unwrap();
+        db.execute(
+            "UPDATE settings SET value=? WHERE key='cnip_stats'",
+            &[Value::Text(payload(i))],
+        )
+        .unwrap();
+        db.execute("DELETE FROM settings WHERE key='cnip_stats'", &[])
+            .unwrap();
+        db.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?)",
+            &[
+                Value::Text("cnip_stats".into()),
+                Value::Text(payload(i + 1000)),
+            ],
+        )
+        .unwrap();
+        db.commit().unwrap();
+    }
+    assert_eq!(
+        db.execute("SELECT value FROM settings WHERE key='cnip_stats'", &[])
+            .unwrap()
+            .rows,
+        vec![vec![Value::Text(payload(1230))]]
+    );
+    let pages_after_tx = db.info().page_count;
+    assert!(
+        pages_after_tx <= pages_initial + 32,
+        "overflow tx update/delete leaked pages: initial={pages_initial}, after={pages_after_tx}"
+    );
+
+    db.check().unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let mut reopened = Database::open(&f.0).unwrap();
+    assert_eq!(
+        reopened
+            .execute("SELECT value FROM settings WHERE key='cnip_stats'", &[])
+            .unwrap()
+            .rows,
+        vec![vec![Value::Text(payload(1230))]]
+    );
+    reopened.check().unwrap();
+}

@@ -1466,7 +1466,10 @@ impl Database {
                 }
                 covered = overlay::prepare_change(view, table, id, old_key, false)?;
             }
-            table.heap().update(view, id, &encoded)?;
+            let freed = table.heap().update_returning_freed(view, id, &encoded)?;
+            if !freed.is_empty() {
+                view.free_pages(&freed)?;
+            }
             let table_id = table.id;
             if let Some(covered) = covered {
                 catalog.record_covered_mutation(view, table_id, covered)?;
@@ -1523,7 +1526,10 @@ impl Database {
                 covered = overlay::prepare_change(view, table, id, key, true)?;
                 tree.delete(view, key)?;
             }
-            let deleted = table.heap().delete(view, id)?;
+            let (deleted, freed) = table.heap().delete_returning_freed(view, id)?;
+            if !freed.is_empty() {
+                view.free_pages(&freed)?;
+            }
             let table_id = table.id;
             if deleted {
                 if let Some(covered) = covered {

@@ -632,10 +632,18 @@ impl Heap {
         Ok(Some(&page.payload[offset..offset + len]))
     }
     pub fn update(&self, store: &mut impl PageStore, id: RecordId, value: &[u8]) -> Result<()> {
-        let value = overflow::store_value(store, self.table_id, value)?;
-        self.update_stored(store, id, &value)
+        self.update_returning_freed(store, id, value).map(|_| ())
     }
-    fn update_stored(&self, store: &mut impl PageStore, id: RecordId, value: &[u8]) -> Result<()> {
+    /// Replace a heap record, returning any previous overflow page IDs freed by this update.
+    pub fn update_returning_freed(
+        &self,
+        store: &mut impl PageStore,
+        id: RecordId,
+        value: &[u8],
+    ) -> Result<Vec<PageId>> {
+        if value.len() > MAX_LOGICAL_RECORD {
+            return Err(Error::Invalid("record exceeds 8 MiB logical limit".into()));
+        }
         let mut raw = store.read_page(id.page)?;
         let info = layout(&raw, self.table_id)?;
         if id.slot as usize >= info.count {
@@ -645,33 +653,69 @@ impl Heap {
         if raw.payload[start + 8] == 0 || u32_at(&raw.payload, start + 4) != id.generation {
             return Err(Error::Invalid("stale or missing record ID".into()));
         }
-        let len = u16_at(&raw.payload, start + 2) as usize;
-        if value.len() == len {
-            let offset = u16_at(&raw.payload, start) as usize;
-            raw.payload[offset..offset + len].copy_from_slice(value);
-            return store.write_owned_page(raw);
+        let old_offset = u16_at(&raw.payload, start) as usize;
+        let old_len = u16_at(&raw.payload, start + 2) as usize;
+        let old_bytes = &raw.payload[old_offset..old_offset + old_len];
+        let needed_len = overflow::stored_len(value);
+        if needed_len > old_len {
+            let decoded = SlottedPage::decode(&raw, self.table_id)?;
+            if needed_len > old_len + decoded.free_bytes() {
+                return Err(Error::Invalid("record growth exceeds page capacity".into()));
+            }
         }
-        let mut page = SlottedPage::decode(&raw, self.table_id)?;
-        page.update(id.slot, id.generation, value)?;
-        store.write_owned_page(page.encode(id.page)?)
-    }
-    pub fn delete(&self, store: &mut impl PageStore, id: RecordId) -> Result<bool> {
-        let mut page = self.load(store, id.page)?;
-        let deleted = page.delete(id.slot, id.generation);
-        if deleted {
+        let mut freed = Vec::new();
+        overflow::collect_pages(store, self.table_id, old_bytes, &mut freed)?;
+        let stored = overflow::store_value(store, self.table_id, value)?;
+        if stored.len() == old_len {
+            raw.payload[old_offset..old_offset + old_len].copy_from_slice(&stored);
+            store.write_owned_page(raw)?;
+        } else {
+            let mut page = SlottedPage::decode(&raw, self.table_id)?;
+            page.update(id.slot, id.generation, &stored)?;
             store.write_owned_page(page.encode(id.page)?)?;
         }
-        Ok(deleted)
+        Ok(freed)
+    }
+    pub fn delete(&self, store: &mut impl PageStore, id: RecordId) -> Result<bool> {
+        self.delete_returning_freed(store, id)
+            .map(|(deleted, _)| deleted)
+    }
+    /// Delete a heap record, returning whether it existed and any overflow page IDs freed.
+    pub fn delete_returning_freed(
+        &self,
+        store: &mut impl PageStore,
+        id: RecordId,
+    ) -> Result<(bool, Vec<PageId>)> {
+        let mut page = self.load(store, id.page)?;
+        let Some(bytes) = page.get(id.slot, id.generation) else {
+            return Ok((false, Vec::new()));
+        };
+        let mut freed = Vec::new();
+        overflow::collect_pages(store, self.table_id, bytes, &mut freed)?;
+        let deleted = page.delete(id.slot, id.generation);
+        debug_assert!(deleted);
+        store.write_owned_page(page.encode(id.page)?)?;
+        Ok((true, freed))
     }
     /// Delete a batch of record IDs grouped by page so each touched heap page
     /// is decoded, updated and re-encoded once.
     pub fn delete_batch(&self, store: &mut impl PageStore, ids: &[RecordId]) -> Result<usize> {
+        self.delete_batch_returning_freed(store, ids)
+            .map(|(deleted, _)| deleted)
+    }
+    /// Delete a batch of record IDs grouped by page, returning the count deleted and any overflow page IDs freed.
+    pub fn delete_batch_returning_freed(
+        &self,
+        store: &mut impl PageStore,
+        ids: &[RecordId],
+    ) -> Result<(usize, Vec<PageId>)> {
         if ids.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let mut sorted = ids.to_vec();
         sorted.sort_unstable_by_key(|id| (id.page, id.slot));
         let mut deleted = 0usize;
+        let mut freed = Vec::new();
         let mut start = 0usize;
         while start < sorted.len() {
             let page_id = sorted[start].page;
@@ -682,9 +726,12 @@ impl Heap {
             let mut page = self.load(store, page_id)?;
             let mut modified = false;
             for &id in &sorted[start..end] {
-                if page.delete(id.slot, id.generation) {
-                    deleted += 1;
-                    modified = true;
+                if let Some(bytes) = page.get(id.slot, id.generation) {
+                    overflow::collect_pages(store, self.table_id, bytes, &mut freed)?;
+                    if page.delete(id.slot, id.generation) {
+                        deleted += 1;
+                        modified = true;
+                    }
                 }
             }
             if modified {
@@ -692,7 +739,7 @@ impl Heap {
             }
             start = end;
         }
-        Ok(deleted)
+        Ok((deleted, freed))
     }
     /// Collect every page owned by this heap (slotted heap pages and live overflow chains).
     pub fn collect_pages(&self, store: &mut impl PageStore) -> Result<Vec<PageId>> {

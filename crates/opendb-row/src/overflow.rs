@@ -5,6 +5,13 @@ pub const OVERFLOW_PAGE_KIND: u16 = 12;
 pub const MAX_LOGICAL_RECORD: usize = 8 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"OVR1";
 const CHUNK: usize = MAX_PAYLOAD - 28;
+pub(super) fn stored_len(value: &[u8]) -> usize {
+    if value.len() > MAX_RECORD_SIZE || value.starts_with(MAGIC) {
+        32
+    } else {
+        value.len()
+    }
+}
 pub(super) fn store_value<'a>(
     store: &mut impl PageStore,
     table: u64,
