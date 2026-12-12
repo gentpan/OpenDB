@@ -12,9 +12,10 @@ use crate::{
     CancellationToken, DataType, Database, EncryptionKey, Error, OpenOptions, OutputColumn,
     QueryOptions, Result, StatementResult, StreamOptions, Value, decode_table_row,
 };
+use opendb_sql::{SqlDialect, ast, parse_dialect_statement};
 use opendb_storage::Storage;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -126,6 +127,14 @@ fn collect_fts_defs(db: &mut Database) -> Result<Vec<(String, String, Vec<String
     Ok(out)
 }
 
+fn index_is_unique(def: &str) -> bool {
+    let trimmed = def.trim().trim_end_matches(';');
+    match parse_dialect_statement(SqlDialect::Sqlite, trimmed) {
+        Ok(ast::Statement::CreateIndex(ci)) => ci.unique,
+        _ => true,
+    }
+}
+
 fn rebuild_compacted_into(src: &mut Database, dst: &mut Database) -> Result<()> {
     let cat = introspect_opendb_catalog(src)?;
     let analytics_tables: HashSet<String> = src
@@ -135,9 +144,43 @@ fn rebuild_compacted_into(src: &mut Database, dst: &mut Database) -> Result<()> 
         .collect();
     let fts_defs = collect_fts_defs(src)?;
 
+    let mut pre_analytics_non_unique: HashMap<String, Vec<String>> = HashMap::new();
+    let mut deferred_indexes: Vec<String> = Vec::new();
+    for (_, tname, def) in &cat.indexes {
+        let stmt = def.trim().trim_end_matches(';').to_string();
+        if analytics_tables.contains(tname) && !index_is_unique(&stmt) {
+            pre_analytics_non_unique
+                .entry(tname.clone())
+                .or_default()
+                .push(stmt);
+        } else {
+            deferred_indexes.push(stmt);
+        }
+    }
+
     for spec in &cat.tables {
+        let target_lower = spec.target_name.to_lowercase();
+        let is_analytics = analytics_tables.contains(&target_lower);
         if let Some(raw_ddl) = cat.raw_table_sqls.get(&spec.target_name) {
             dst.execute(raw_ddl, &[])?;
+
+            let mut use_analytics = false;
+            if is_analytics {
+                if dst
+                    .active_catalog()
+                    .table(&spec.target_name)?
+                    .primary_key
+                    .is_some()
+                {
+                    dst.compact_analytics(&spec.target_name)?;
+                    use_analytics = true;
+                }
+                if let Some(ix_ddls) = pre_analytics_non_unique.remove(&target_lower) {
+                    for ix_ddl in ix_ddls {
+                        dst.execute(&ix_ddl, &[])?;
+                    }
+                }
+            }
 
             let col_list = spec
                 .columns
@@ -146,15 +189,22 @@ fn rebuild_compacted_into(src: &mut Database, dst: &mut Database) -> Result<()> 
                 .collect::<Vec<_>>()
                 .join(", ");
             let select_sql = format!("SELECT {col_list} FROM {}", quote_ident(&spec.target_name));
-            let mut stream = src.stream_sql(&select_sql, &[], StreamOptions::default())?;
-            let mut inserter = BatchInserter::new(dst, spec, &MigrationOptions::default())?;
-            while let Some(batch) = stream.next_batch()? {
-                for row in batch {
-                    inserter.push(dst, row)?;
+            let loaded_direct = if use_analytics {
+                dst.bulk_load_analytics_direct(src, &select_sql, &spec.target_name)?
+            } else {
+                false
+            };
+            if !loaded_direct {
+                let mut stream = src.stream_sql(&select_sql, &[], StreamOptions::default())?;
+                let mut inserter = BatchInserter::new(dst, spec, &MigrationOptions::default())?;
+                while let Some(batch) = stream.next_batch()? {
+                    for row in batch {
+                        inserter.push(dst, row)?;
+                    }
                 }
+                drop(stream);
+                let _ = inserter.finish(dst)?;
             }
-            drop(stream);
-            let _ = inserter.finish(dst)?;
 
             if spec.has_autoincrement
                 && let Some(wm) = spec.sequence_watermark
@@ -162,9 +212,22 @@ fn rebuild_compacted_into(src: &mut Database, dst: &mut Database) -> Result<()> 
             {
                 dst.set_sql_sequence(&spec.target_name, wm)?;
             }
+
+            if use_analytics && !loaded_direct {
+                dst.compact_analytics(&spec.target_name)?;
+            }
         } else {
             let src_tbl = src.active_catalog().table(&spec.target_name)?.clone();
             dst.create_table(src_tbl.schema.clone())?;
+            let use_analytics = is_analytics
+                && dst
+                    .active_catalog()
+                    .table(&spec.target_name)?
+                    .primary_key
+                    .is_some();
+            if use_analytics {
+                dst.compact_analytics(&spec.target_name)?;
+            }
             let mut cursor = src_tbl.heap().cursor();
             loop {
                 let batch = src.read(|view| cursor.next_batch(view, 256))?;
@@ -176,11 +239,14 @@ fn rebuild_compacted_into(src: &mut Database, dst: &mut Database) -> Result<()> 
                     dst.raw_insert(&src_tbl.schema.name, &row)?;
                 }
             }
+            if use_analytics {
+                dst.compact_analytics(&spec.target_name)?;
+            }
         }
     }
 
-    for (_, _, def) in &cat.indexes {
-        dst.execute(def.trim().trim_end_matches(';'), &[])?;
+    for ix_ddl in deferred_indexes {
+        dst.execute(&ix_ddl, &[])?;
     }
 
     // Retry views across passes to honor inter-view dependencies cleanly.
@@ -218,16 +284,6 @@ fn rebuild_compacted_into(src: &mut Database, dst: &mut Database) -> Result<()> 
         }
         let call_sql = format!("CALL create_fts_index({})", arg_list.join(", "));
         dst.execute(&call_sql, &[])?;
-    }
-
-    for spec in &cat.tables {
-        if analytics_tables.contains(&spec.target_name.to_lowercase()) {
-            let call_sql = format!(
-                "CALL opendb_compact_analytics('{}')",
-                spec.target_name.replace('\'', "''")
-            );
-            dst.execute(&call_sql, &[])?;
-        }
     }
 
     Ok(())
@@ -1212,12 +1268,25 @@ pub(crate) fn try_execute_pragma_sql(
             None => Ok(Some(pragma_row(
                 "wal_autocheckpoint",
                 DataType::Integer,
-                Value::Integer(0),
+                Value::Integer(
+                    (db.storage.wal_checkpoint_bytes() / opendb_storage::PAGE_SIZE) as i64,
+                ),
             ))),
             Some(v) => {
-                let _: i64 = v.trim().trim_matches('\'').parse().map_err(|_| {
+                let pages: i64 = v.trim().trim_matches('\'').parse().map_err(|_| {
                     Error::Invalid(format!("invalid PRAGMA wal_autocheckpoint: {v}"))
                 })?;
+                if pages < 0 {
+                    return Err(Error::Invalid(format!(
+                        "invalid PRAGMA wal_autocheckpoint: {v}"
+                    )));
+                }
+                let bytes = if pages == 0 {
+                    usize::MAX
+                } else {
+                    (pages as usize).saturating_mul(opendb_storage::PAGE_SIZE)
+                };
+                db.storage.set_wal_checkpoint_bytes(bytes);
                 Ok(Some(StatementResult::default()))
             }
         },

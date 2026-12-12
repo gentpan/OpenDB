@@ -780,6 +780,30 @@ fn pragma_sync_mode_and_cache_size_roundtrip() {
         vec![vec![Value::Integer(512)]]
     );
 
+    // WAL checkpoint threshold tuning via PRAGMA wal_autocheckpoint
+    assert_eq!(
+        db.execute("PRAGMA wal_autocheckpoint", &[]).unwrap().rows,
+        vec![vec![Value::Integer(8192)]]
+    );
+    db.execute("PRAGMA wal_autocheckpoint = 4096", &[]).unwrap();
+    assert_eq!(
+        db.execute("PRAGMA wal_autocheckpoint", &[]).unwrap().rows,
+        vec![vec![Value::Integer(4096)]]
+    );
+    // Clamps below minimum 1 MiB (256 * 4096)
+    db.execute("PRAGMA wal_autocheckpoint = 1", &[]).unwrap();
+    assert_eq!(
+        db.execute("PRAGMA wal_autocheckpoint", &[]).unwrap().rows,
+        vec![vec![Value::Integer(256)]]
+    );
+    // Zero expands to MAX_WAL_BYTES (> 8192 pages)
+    db.execute("PRAGMA wal_autocheckpoint = 0", &[]).unwrap();
+    match db.execute("PRAGMA wal_autocheckpoint", &[]).unwrap().rows[0][0] {
+        Value::Integer(pages) => assert!(pages > 8192, "expected >8192, got {pages}"),
+        ref other => panic!("unexpected value: {other:?}"),
+    }
+    assert!(db.execute("PRAGMA wal_autocheckpoint = -1", &[]).is_err());
+
     // Toggling durability inside an active transaction is rejected
     db.begin().unwrap();
     assert!(db.execute("PRAGMA synchronous = FULL", &[]).is_err());
@@ -807,4 +831,93 @@ fn pragma_sync_mode_and_cache_size_roundtrip() {
         ]
     );
     reopened.close().unwrap();
+}
+
+#[test]
+fn vacuum_analytics_table_with_indexes_avoids_freelist_bloat() {
+    let dir = TempDir::new("vacuum_analytics");
+    let db_path = dir.path.join("analytics.odb");
+    let mut db = Database::create(&db_path).unwrap();
+
+    db.execute(
+        "CREATE TABLE events (
+            id INTEGER PRIMARY KEY,
+            site_id INTEGER NOT NULL,
+            ts INTEGER NOT NULL,
+            source_id TEXT NOT NULL,
+            payload TEXT NOT NULL
+        )",
+        &[],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE INDEX idx_events_site_ts ON events(site_id, ts)",
+        &[],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE INDEX idx_events_site_payload ON events(site_id, payload)",
+        &[],
+    )
+    .unwrap();
+    db.execute(
+        "CREATE UNIQUE INDEX idx_events_source ON events(site_id, source_id) WHERE source_id <> ''",
+        &[],
+    )
+    .unwrap();
+
+    db.begin().unwrap();
+    for i in 1..=18_000i64 {
+        let source_id = if i % 3 == 0 {
+            format!("src-{i}")
+        } else {
+            String::new()
+        };
+        db.execute(
+            "INSERT INTO events(id, site_id, ts, source_id, payload) VALUES (?, ?, ?, ?, ?)",
+            &[
+                Value::Integer(i),
+                Value::Integer((i % 4) + 1),
+                Value::Integer(1_700_000_000 + i),
+                Value::Text(source_id),
+                Value::Text(format!("p-{}-{}", i % 97, "x".repeat(48))),
+            ],
+        )
+        .unwrap();
+    }
+    db.commit().unwrap();
+
+    db.execute("CALL opendb_compact_analytics('events')", &[])
+        .unwrap();
+    db.execute("DELETE FROM events WHERE id <= 6000", &[])
+        .unwrap();
+    db.vacuum().unwrap();
+    db.check().unwrap();
+
+    assert_eq!(
+        db.execute("SELECT count(*) FROM events", &[]).unwrap().rows,
+        vec![vec![Value::Integer(12_000)]]
+    );
+    let stats = db.storage_stats().unwrap();
+    assert!(
+        stats.freelist_pages * 5 < stats.page_count,
+        "expected freelist < 20% after vacuum, got freelist={} page_count={}",
+        stats.freelist_pages,
+        stats.page_count
+    );
+    let events_stats = stats
+        .tables
+        .iter()
+        .find(|t| t.name == "events")
+        .expect("events stats");
+    assert!(
+        events_stats.analytics_pages > 0,
+        "expected analytics cold storage preserved"
+    );
+    assert!(
+        events_stats.secondary_index_pages < 200,
+        "expected minimal secondary index footprint, got {}",
+        events_stats.secondary_index_pages
+    );
+    db.close().unwrap();
 }

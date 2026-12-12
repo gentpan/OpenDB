@@ -441,7 +441,7 @@ impl Engine<'_> {
         }
         self.mutation_records(META)
     }
-    pub(super) fn rules(&mut self, name: &str) -> Result<Rules> {
+    pub(crate) fn rules(&mut self, name: &str) -> Result<Rules> {
         let table = self.db.active_catalog().table(name)?.clone();
         let mut found = None;
         for (id, row) in self.metadata_rows()? {

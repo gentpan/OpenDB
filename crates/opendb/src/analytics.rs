@@ -820,6 +820,153 @@ impl Database {
         Ok(pending)
     }
 
+    fn flush_direct_cold_stager(
+        &mut self,
+        table_name: &str,
+        table_id: u64,
+        pk_col: usize,
+        pk_anchor: PageId,
+        stager: opendb_column::AnalyticsColumnStager,
+    ) -> Result<()> {
+        let staged = crate::transaction::TxStagedTable {
+            table_name: table_name.to_owned(),
+            table_id,
+            pk_col,
+            pk_anchor,
+            last_pk: None,
+            stager,
+        };
+        let pending = crate::transaction::Pending {
+            changes: self.new_changes(),
+            catalog: self.catalog.clone(),
+            staged: None,
+        };
+        let pending = self.flush_staged_direct_cold(pending, staged)?;
+        self.publish(pending)
+    }
+
+    /// Streams rows directly from `src` into cold CMD3 segments on `self` without
+    /// writing temporary heap or primary-key B+Tree pages. Returns `Ok(false)`
+    /// without mutating `self` if constraints require standard SQL row insertion.
+    pub(crate) fn bulk_load_analytics_direct(
+        &mut self,
+        src: &mut Database,
+        select_sql: &str,
+        table_name: &str,
+    ) -> Result<bool> {
+        if self.in_transaction() || self.has_fts_index_fast(table_name) {
+            return Ok(false);
+        }
+        let (table_id, pk_col, pk_anchor, types, nullable) = {
+            let table = self.active_catalog().table(table_name)?;
+            if table.analytics.is_none()
+                || table.column_snapshot.is_some()
+                || table.schema.columns.len() > 256
+            {
+                return Ok(false);
+            }
+            let Some(pk) = &table.primary_key else {
+                return Ok(false);
+            };
+            (
+                table.id,
+                pk.column,
+                pk.anchor,
+                table
+                    .schema
+                    .columns
+                    .iter()
+                    .map(|c| c.data_type)
+                    .collect::<Vec<_>>(),
+                table
+                    .schema
+                    .columns
+                    .iter()
+                    .map(|c| c.nullable)
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let eligible = if self.has_sql_schema() {
+            let mut engine =
+                Engine::new(self, &[], QueryOptions::default(), CancellationToken::new());
+            let rules = engine.rules(table_name)?;
+            let rules_ok = rules.checks.is_empty()
+                && rules.foreign.is_empty()
+                && rules.unique.iter().all(|u| {
+                    u.predicate.is_none() && u.columns.len() == 1 && u.columns[0] == pk_col
+                });
+            let indexes = engine.indexes(Some(table_name))?;
+            rules_ok && indexes.iter().all(|ix| !ix.unique)
+        } else {
+            true
+        };
+        if !eligible {
+            return Ok(false);
+        }
+
+        let mut stager = opendb_column::AnalyticsColumnStager::new_with_initial(
+            &types,
+            &nullable,
+            MAX_ANALYTICS_SEGMENT_ROWS,
+            4096,
+        )?;
+        let width = types.len();
+        let mut stream = src.stream_sql(select_sql, &[], crate::StreamOptions::default())?;
+        while let Some(batch) = stream.next_batch()? {
+            for row in batch {
+                if row.len() != width {
+                    return Err(Error::Invalid("INSERT value count".into()));
+                }
+                let mut row_bytes = 0usize;
+                for val in &row {
+                    row_bytes = row_bytes.saturating_add(match val {
+                        Value::Null => 0,
+                        Value::Integer(_) => 8,
+                        Value::Boolean(_) => 1,
+                        Value::Float(f) => {
+                            if !f.is_finite() {
+                                return Err(Error::Invalid("non-finite FLOAT value".into()));
+                            }
+                            8
+                        }
+                        Value::Text(s) => s.len(),
+                        Value::Blob(b) => b.len(),
+                    });
+                }
+                if !stager.is_empty()
+                    && (stager.len() >= MAX_ANALYTICS_SEGMENT_ROWS
+                        || stager.expanded_bytes().saturating_add(row_bytes) > SEG_BYTE_SOFT_CAP)
+                {
+                    let full = std::mem::replace(
+                        &mut stager,
+                        opendb_column::AnalyticsColumnStager::new_with_initial(
+                            &types,
+                            &nullable,
+                            MAX_ANALYTICS_SEGMENT_ROWS,
+                            4096,
+                        )?,
+                    );
+                    self.flush_direct_cold_stager(table_name, table_id, pk_col, pk_anchor, full)?;
+                }
+                let mut borrowed = [opendb_common::RecordValue::Null; 256];
+                for (dst, val) in borrowed[..width].iter_mut().zip(row.iter()) {
+                    *dst = opendb_common::RecordValue::from(val);
+                }
+                if row_bytes > SEG_BYTE_SOFT_CAP && stager.is_empty() {
+                    self.insert_record_values_batch(table_name, &borrowed[..width], width)?;
+                } else {
+                    stager.push_record_values(&borrowed[..width])?;
+                }
+            }
+        }
+        drop(stream);
+        if !stager.is_empty() {
+            self.flush_direct_cold_stager(table_name, table_id, pk_col, pk_anchor, stager)?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn try_fuse_analytics_compaction(
         &mut self,
         pending: crate::transaction::Pending,
