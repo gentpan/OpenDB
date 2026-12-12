@@ -1,9 +1,88 @@
 //! Structural validation without collecting all heap records or index entries.
 use crate::{
-    BTree, CancellationToken, Catalog, ColumnSegment, ColumnSnapshot, Database, Error, Page,
-    PageId, PageStore, Result, decode_record, hybrid, integer_key,
+    BTree, CancellationToken, Catalog, ColumnSegment, ColumnSnapshot, Database, Error, PAGE_SIZE,
+    Page, PageId, PageStore, Result, decode_record, hybrid, integer_key,
 };
-use std::ops::Bound;
+use std::{collections::BTreeMap, ops::Bound};
+
+/// Per-table page breakdown returned by [`Database::storage_stats`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableStorageStats {
+    pub name: String,
+    pub heap_pages: u64,
+    pub overflow_pages: u64,
+    pub pk_pages: u64,
+    pub analytics_pages: u64,
+    pub secondary_index_pages: u64,
+}
+
+/// Whole-database storage layout summary returned by [`Database::storage_stats`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageStats {
+    pub page_size: usize,
+    pub page_count: u64,
+    pub wal_bytes: usize,
+    pub freelist_pages: u64,
+    pub kind_counts: BTreeMap<u16, u64>,
+    pub tables: Vec<TableStorageStats>,
+}
+
+enum ReadBackend<'a, 'b> {
+    View(&'a mut crate::transaction::View<'b>),
+    Mmap(opendb_storage::CommittedMmapStore),
+}
+
+impl PageStore for ReadBackend<'_, '_> {
+    fn verifies_page_checksums(&self) -> bool {
+        match self {
+            Self::View(v) => v.verifies_page_checksums(),
+            Self::Mmap(m) => m.verifies_page_checksums(),
+        }
+    }
+    fn has_zero_copy_store(&self) -> bool {
+        match self {
+            Self::View(v) => v.has_zero_copy_store(),
+            Self::Mmap(m) => m.has_zero_copy_store(),
+        }
+    }
+    fn read_page(&mut self, id: PageId) -> Result<Page> {
+        match self {
+            Self::View(v) => v.read_page(id),
+            Self::Mmap(m) => m.read_page(id),
+        }
+    }
+    fn read_scan_page(&mut self, id: PageId) -> Result<Page> {
+        match self {
+            Self::View(v) => v.read_scan_page(id),
+            Self::Mmap(m) => m.read_scan_page(id),
+        }
+    }
+    fn read_point_page(&mut self, id: PageId) -> Result<Page> {
+        match self {
+            Self::View(v) => v.read_point_page(id),
+            Self::Mmap(m) => m.read_point_page(id),
+        }
+    }
+    fn with_point_page<R>(
+        &mut self,
+        id: PageId,
+        visitor: impl FnOnce(u16, &[u8]) -> Result<R>,
+    ) -> Result<R> {
+        match self {
+            Self::View(v) => v.with_point_page(id, visitor),
+            Self::Mmap(m) => m.with_point_page(id, visitor),
+        }
+    }
+    fn write_page(&mut self, _: &Page) -> Result<()> {
+        Err(Error::Invalid("integrity check is read-only".into()))
+    }
+    fn allocate_page(&mut self) -> Result<PageId> {
+        Err(Error::Invalid("integrity check is read-only".into()))
+    }
+    fn sync(&mut self) -> Result<()> {
+        Err(Error::Invalid("integrity check is read-only".into()))
+    }
+}
 
 /// All nested structural traversals observe cancellation between page reads,
 /// including catalog chains, column chunks and B+Tree recursion.
@@ -15,11 +94,36 @@ impl<S: PageStore> PageStore for CheckedStore<'_, S> {
     fn verifies_page_checksums(&self) -> bool {
         self.inner.verifies_page_checksums()
     }
+    fn has_zero_copy_store(&self) -> bool {
+        self.inner.has_zero_copy_store()
+    }
     fn read_page(&mut self, id: PageId) -> Result<Page> {
         self.cancellation.check()?;
         let page = self.inner.read_page(id)?;
         self.cancellation.check()?;
         Ok(page)
+    }
+    fn read_scan_page(&mut self, id: PageId) -> Result<Page> {
+        self.cancellation.check()?;
+        let page = self.inner.read_scan_page(id)?;
+        self.cancellation.check()?;
+        Ok(page)
+    }
+    fn read_point_page(&mut self, id: PageId) -> Result<Page> {
+        self.cancellation.check()?;
+        let page = self.inner.read_point_page(id)?;
+        self.cancellation.check()?;
+        Ok(page)
+    }
+    fn with_point_page<R>(
+        &mut self,
+        id: PageId,
+        visitor: impl FnOnce(u16, &[u8]) -> Result<R>,
+    ) -> Result<R> {
+        self.cancellation.check()?;
+        let res = self.inner.with_point_page(id, visitor)?;
+        self.cancellation.check()?;
+        Ok(res)
     }
     fn write_page(&mut self, _: &Page) -> Result<()> {
         Err(Error::Invalid("integrity check is read-only".into()))
@@ -50,8 +154,15 @@ impl Database {
         self.read(|view| {
             let page_count = view.changes.page_count;
             let catalog_root = view.changes.catalog_root;
+            let mut backend = if view.changes.pages.is_empty()
+                && let Some(mmap) = view.storage.committed_mmap_store()
+            {
+                ReadBackend::Mmap(mmap)
+            } else {
+                ReadBackend::View(view)
+            };
             let mut store = CheckedStore {
-                inner: view,
+                inner: &mut backend,
                 cancellation,
             };
             let loaded = Catalog::load(&mut store, catalog_root)?;
@@ -66,8 +177,9 @@ impl Database {
                 if freed_pages.contains(&id) {
                     continue;
                 }
-                let page = store.read_page(id)?;
-                if page.kind == opendb_column::SNAPSHOT_MANIFEST_KIND {
+                let kind = store.with_point_page(id, |kind, _| Ok(kind))?;
+                if kind == opendb_column::SNAPSHOT_MANIFEST_KIND {
+                    let page = store.read_point_page(id)?;
                     let mut decoder = opendb_common::Decoder::new(&page.payload);
                     decoder.take(4)?;
                     let root = decoder.u64()?;
@@ -101,8 +213,8 @@ impl Database {
                             )?;
                         }
                     }
-                }
-                if page.kind == opendb_column::COLUMN_MANIFEST_KIND {
+                } else if kind == opendb_column::COLUMN_MANIFEST_KIND {
+                    let page = store.read_point_page(id)?;
                     let mut decoder = opendb_common::Decoder::new(&page.payload);
                     decoder.take(4)?;
                     let table_id = decoder.u64()?;
@@ -284,6 +396,105 @@ impl Database {
             }
             cancellation.check()?;
             Ok(page_count - 2)
+        })
+    }
+
+    /// Collects page-kind distribution, freelist headroom, and per-table physical page counts.
+    pub fn storage_stats(&mut self) -> Result<StorageStats> {
+        self.materialize_tx_staging()?;
+        let wal_bytes = self.storage.wal_bytes();
+        let (freelist_root, tables) = {
+            let catalog = self.active_catalog();
+            (
+                catalog.freelist_root(),
+                catalog.tables().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let index_pages = crate::relational::index::index_pages_by_table(self)?;
+        self.read(|view| {
+            let page_count = view.changes.page_count;
+            let mut backend = if view.changes.pages.is_empty()
+                && let Some(mmap) = view.storage.committed_mmap_store()
+            {
+                ReadBackend::Mmap(mmap)
+            } else {
+                ReadBackend::View(view)
+            };
+            let freed_pages =
+                crate::freelist::collect_all(&mut backend, freelist_root, page_count)?;
+            let mut kind_counts: BTreeMap<u16, u64> = BTreeMap::new();
+            for id in 2..page_count {
+                if freed_pages.contains(&id) {
+                    continue;
+                }
+                backend.with_point_page(id, |kind, _| {
+                    *kind_counts.entry(kind).or_insert(0) += 1;
+                    Ok(())
+                })?;
+            }
+
+            let mut table_stats = Vec::new();
+            for table in &tables {
+                if table.schema.name.starts_with("__opendb_") {
+                    continue;
+                }
+                let mut heap_pages = 0u64;
+                let mut overflow_pages = 0u64;
+                for pid in table.heap().collect_pages(&mut backend)? {
+                    let kind = backend.with_point_page(pid, |k, _| Ok(k))?;
+                    if kind == opendb_row::OVERFLOW_PAGE_KIND {
+                        overflow_pages += 1;
+                    } else {
+                        heap_pages += 1;
+                    }
+                }
+                let pk_pages = if let Some(pk) = &table.primary_key {
+                    BTree { anchor: pk.anchor }
+                        .collect_pages(&mut backend)?
+                        .len() as u64
+                } else {
+                    0
+                };
+                let mut analytics_pages = 0u64;
+                if let Some(meta) = &table.analytics
+                    && meta.manifest_root != 0
+                {
+                    let manifest = opendb_column::AnalyticsManifest::load(
+                        &mut backend,
+                        meta.manifest_root,
+                        table.id,
+                    )?;
+                    analytics_pages += manifest.collect_owned_pages().len() as u64;
+                    for leaf in &manifest.leaves {
+                        for seg in &leaf.segments {
+                            analytics_pages +=
+                                seg.segment.collect_pages(&mut backend)?.len() as u64;
+                            if seg.del_page != 0 {
+                                analytics_pages += 1;
+                            }
+                        }
+                    }
+                }
+                table_stats.push(TableStorageStats {
+                    name: table.schema.name.clone(),
+                    heap_pages,
+                    overflow_pages,
+                    pk_pages,
+                    analytics_pages,
+                    secondary_index_pages: index_pages
+                        .get(&table.schema.name)
+                        .copied()
+                        .unwrap_or(0),
+                });
+            }
+            Ok(StorageStats {
+                page_size: PAGE_SIZE,
+                page_count,
+                wal_bytes,
+                freelist_pages: freed_pages.len() as u64,
+                kind_counts,
+                tables: table_stats,
+            })
         })
     }
 }

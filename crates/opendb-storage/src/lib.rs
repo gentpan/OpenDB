@@ -47,6 +47,7 @@ pub struct StorageOptions {
     pub busy_timeout: std::time::Duration,
     pub encryption: Option<EncryptionKey>,
     pub sync_mode: SyncMode,
+    pub wal_checkpoint_bytes: Option<usize>,
 }
 
 impl StorageOptions {
@@ -56,6 +57,7 @@ impl StorageOptions {
             busy_timeout: std::time::Duration::ZERO,
             encryption: None,
             sync_mode: SyncMode::Full,
+            wal_checkpoint_bytes: None,
         }
     }
 
@@ -71,6 +73,11 @@ impl StorageOptions {
 
     pub fn with_sync_mode(mut self, sync_mode: SyncMode) -> Self {
         self.sync_mode = sync_mode;
+        self
+    }
+
+    pub fn with_wal_checkpoint_bytes(mut self, bytes: usize) -> Self {
+        self.wal_checkpoint_bytes = Some(bytes);
         self
     }
 }
@@ -161,6 +168,7 @@ pub struct Storage {
     wal_directory_synced: bool,
     wal: Option<recovery::WalState>,
     wal_encode_buf: Vec<u8>,
+    wal_checkpoint_bytes: usize,
     sync_mode: SyncMode,
     cipher: Option<std::sync::Arc<crypto::PageCipher>>,
     read_view: Option<std::sync::Arc<snapshot::ReadView>>,
@@ -274,6 +282,9 @@ impl Storage {
         let mut storage =
             Self::from_parts(Some(file), header, 0, options.cache_pages, wal_path, cipher);
         storage.sync_mode = options.sync_mode;
+        if let Some(bytes) = options.wal_checkpoint_bytes {
+            storage.set_wal_checkpoint_bytes(bytes);
+        }
         Ok(storage)
     }
 
@@ -453,6 +464,9 @@ impl Storage {
             cipher,
         );
         storage.sync_mode = options.sync_mode;
+        if let Some(bytes) = options.wal_checkpoint_bytes {
+            storage.set_wal_checkpoint_bytes(bytes);
+        }
         storage.remap_committed();
         Ok(storage)
     }
@@ -479,6 +493,7 @@ impl Storage {
             wal_directory_synced: false,
             wal: None,
             wal_encode_buf: Vec::new(),
+            wal_checkpoint_bytes: WAL_CHECKPOINT_BYTES,
             sync_mode: SyncMode::Full,
             cipher,
             read_view: None,
@@ -494,6 +509,20 @@ impl Storage {
     #[inline]
     pub fn set_sync_mode(&mut self, sync_mode: SyncMode) {
         self.sync_mode = sync_mode;
+    }
+
+    #[inline]
+    pub fn wal_checkpoint_bytes(&self) -> usize {
+        self.wal_checkpoint_bytes
+    }
+
+    pub fn set_wal_checkpoint_bytes(&mut self, bytes: usize) {
+        self.wal_checkpoint_bytes = bytes.clamp(1024 * 1024, opendb_wal::MAX_WAL_BYTES);
+    }
+
+    #[inline]
+    pub fn wal_bytes(&self) -> usize {
+        self.wal.as_ref().map_or(0, |w| w.bytes)
     }
 
     #[inline]
@@ -651,7 +680,7 @@ impl Storage {
         if self
             .wal
             .as_ref()
-            .is_some_and(|wal| wal.bytes + needed > WAL_CHECKPOINT_BYTES)
+            .is_some_and(|wal| wal.bytes + needed > self.wal_checkpoint_bytes)
         {
             self.flush_wal()?;
         }
@@ -748,24 +777,34 @@ impl Storage {
         self.mmap = None;
         if self.cipher.is_none()
             && self.read_view.is_none()
-            && self.wal.is_none()
             && let Some(file) = &self.file
         {
-            self.mmap = mmap::ReadOnlyMmap::map_committed(file, self.header.page_count)
-                .map(std::sync::Arc::new);
+            let file_pages = file
+                .metadata()
+                .ok()
+                .map_or(0, |m| m.len() / PAGE_SIZE as u64);
+            let main_pages = file_pages.min(self.header.page_count);
+            self.mmap =
+                mmap::ReadOnlyMmap::map_committed(file, main_pages).map(std::sync::Arc::new);
         }
     }
 
-    /// Returns a shareable zero-copy read-only mmap page store when no active
-    /// snapshot, live WAL overlay, or poisoned state is present.
+    /// Returns a shareable zero-copy read-only mmap page store backed by the
+    /// committed base mapping plus any active WAL or read-snapshot overlay.
     pub fn committed_mmap_store(&self) -> Option<CommittedMmapStore> {
-        if self.poisoned || self.read_view.is_some() || self.wal.is_some() {
+        if self.poisoned || self.cipher.is_some() {
             return None;
         }
         let mmap = self.mmap.as_ref()?.clone();
         Some(CommittedMmapStore {
             mmap,
             page_count: self.header.page_count,
+            wal: if self.read_view.is_some() {
+                None
+            } else {
+                self.wal.as_ref().map(|w| w.shared_overlay())
+            },
+            read_view: self.read_view.clone(),
         })
     }
 
@@ -790,6 +829,7 @@ impl Storage {
                 return Err(error);
             }
             self.wal = None;
+            self.remap_committed();
         }
         Ok(())
     }
@@ -1076,7 +1116,7 @@ impl PageStore for Storage {
     }
     #[inline]
     fn has_zero_copy_store(&self) -> bool {
-        self.mmap.is_some() && self.read_view.is_none() && self.wal.is_none()
+        self.mmap.is_some() && !self.poisoned && self.cipher.is_none()
     }
     fn read_scan_page(&mut self, id: PageId) -> Result<Page> {
         self.check_id(id)?;
@@ -1346,11 +1386,16 @@ impl PageStore for Storage {
     }
 }
 
-/// Shareable read-only [`PageStore`] backed by a validated committed mmap window.
+type SharedWalOverlay = (std::sync::Arc<File>, std::sync::Arc<HashMap<PageId, u64>>);
+
+/// Shareable read-only [`PageStore`] backed by a validated committed mmap window
+/// with safe overlays for live WAL frames and isolated read snapshots.
 #[derive(Clone)]
 pub struct CommittedMmapStore {
     mmap: std::sync::Arc<mmap::ReadOnlyMmap>,
     page_count: u64,
+    wal: Option<SharedWalOverlay>,
+    read_view: Option<std::sync::Arc<snapshot::ReadView>>,
 }
 
 impl CommittedMmapStore {
@@ -1372,6 +1417,21 @@ impl CommittedMmapStore {
             None => Err(Error::Corrupt("missing committed mmap page".into())),
         }
     }
+
+    fn read_wal_page(wal_file: &File, id: PageId, offset: u64) -> Result<Page> {
+        let mut bytes = [0; PAGE_SIZE];
+        #[cfg(any(unix, windows))]
+        {
+            read_exact_at_file(wal_file, &mut bytes, offset)?;
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let mut f = wal_file;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut bytes)?;
+        }
+        format::decode_page(None, bytes, id)
+    }
 }
 
 impl PageStore for CommittedMmapStore {
@@ -1379,7 +1439,38 @@ impl PageStore for CommittedMmapStore {
         true
     }
 
+    #[inline]
+    fn has_zero_copy_store(&self) -> bool {
+        true
+    }
+
     fn read_page(&mut self, id: PageId) -> Result<Page> {
+        self.check_id(id)?;
+        if let Some(view) = &self.read_view {
+            let pages = view
+                .pages
+                .read()
+                .map_err(|_| Error::Invalid("snapshot retention mutex poisoned".into()))?;
+            if !view.valid.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Error::Invalid(
+                    "read snapshot retention budget exceeded".into(),
+                ));
+            }
+            if let Some(page) = pages.get(&id) {
+                return Ok(page.as_ref().clone());
+            }
+            let (kind, payload) = self.validated_payload(id)?;
+            return Ok(Page {
+                id,
+                kind,
+                payload: payload.to_vec(),
+            });
+        }
+        if let Some((wal_file, wal_offsets)) = &self.wal
+            && let Some(&offset) = wal_offsets.get(&id)
+        {
+            return Self::read_wal_page(wal_file, id, offset);
+        }
         let (kind, payload) = self.validated_payload(id)?;
         Ok(Page {
             id,
@@ -1401,6 +1492,29 @@ impl PageStore for CommittedMmapStore {
         id: PageId,
         visitor: impl FnOnce(u16, &[u8]) -> Result<R>,
     ) -> Result<R> {
+        self.check_id(id)?;
+        if let Some(view) = &self.read_view {
+            let pages = view
+                .pages
+                .read()
+                .map_err(|_| Error::Invalid("snapshot retention mutex poisoned".into()))?;
+            if !view.valid.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Error::Invalid(
+                    "read snapshot retention budget exceeded".into(),
+                ));
+            }
+            if let Some(page) = pages.get(&id) {
+                return visitor(page.kind, &page.payload);
+            }
+            let (kind, payload) = self.validated_payload(id)?;
+            return visitor(kind, payload);
+        }
+        if let Some((wal_file, wal_offsets)) = &self.wal
+            && let Some(&offset) = wal_offsets.get(&id)
+        {
+            let page = Self::read_wal_page(wal_file, id, offset)?;
+            return visitor(page.kind, &page.payload);
+        }
         let (kind, payload) = self.validated_payload(id)?;
         visitor(kind, payload)
     }
@@ -1829,35 +1943,45 @@ mod scan_admission_tests {
 
         let mut db = Storage::create(&path, 4).unwrap();
         let wal = recovery::wal_path(&path).unwrap();
-        let pages: BTreeMap<PageId, Page> = (2..12u64)
+        let base_pages: BTreeMap<PageId, Page> = (2..12u64)
             .map(|id| (id, Page::new(id, 6, vec![(id * 7) as u8; 256]).unwrap()))
             .collect();
-        db.commit_pages(&pages, 12, 0).unwrap();
-        assert!(
-            db.committed_mmap_store().is_none(),
-            "active WAL disables shared mmap store"
-        );
+        db.commit_pages(&base_pages, 12, 0).unwrap();
         db.checkpoint().unwrap();
 
-        let shared = db.committed_mmap_store().expect("checkpointed mmap store");
+        // Active WAL updates existing pages (2, 3) and allocates new pages (12, 13);
+        // CommittedMmapStore must remain active and merge WAL overlays cleanly.
+        let wal_pages = BTreeMap::from([
+            (2, Page::new(2, 6, vec![0xAA; 256]).unwrap()),
+            (3, Page::new(3, 6, vec![0xBB; 256]).unwrap()),
+            (12, Page::new(12, 6, vec![0xCC; 256]).unwrap()),
+            (13, Page::new(13, 6, vec![0xDD; 256]).unwrap()),
+        ]);
+        db.commit_pages(&wal_pages, 14, 0).unwrap();
+
+        let shared_wal = db.committed_mmap_store().expect("WAL-aware mmap store");
         let handles: Vec<_> = (0..4)
             .map(|t| {
-                let mut local = shared.clone();
+                let mut local = shared_wal.clone();
                 std::thread::spawn(move || {
-                    for id in 2..12u64 {
+                    for id in 2..14u64 {
+                        let expected = match id {
+                            2 => 0xAA,
+                            3 => 0xBB,
+                            12 => 0xCC,
+                            13 => 0xDD,
+                            other => (other * 7) as u8,
+                        };
                         local
                             .with_point_page(id, |kind, payload| {
                                 assert_eq!(kind, 6);
-                                assert_eq!(payload, vec![(id * 7) as u8; 256].as_slice());
+                                assert_eq!(payload, vec![expected; 256].as_slice());
                                 Ok(())
                             })
                             .unwrap();
-                        assert_eq!(
-                            local.read_page(id).unwrap().payload,
-                            vec![(id * 7) as u8; 256]
-                        );
+                        assert_eq!(local.read_page(id).unwrap().payload, vec![expected; 256]);
                     }
-                    assert!(local.read_page(12).is_err());
+                    assert!(local.read_page(14).is_err());
                     assert!(local.allocate_page().is_err());
                     t
                 })
@@ -1866,9 +1990,92 @@ mod scan_admission_tests {
         for h in handles {
             h.join().unwrap();
         }
+        drop(shared_wal);
+
+        db.checkpoint().unwrap();
+        let shared = db.committed_mmap_store().expect("checkpointed mmap store");
+        assert_eq!(
+            shared.clone().read_page(12).unwrap().payload,
+            vec![0xCC; 256]
+        );
         drop(shared);
         drop(db);
 
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wal);
+    }
+
+    #[test]
+    fn read_snapshot_committed_mmap_store_stays_isolated_across_concurrent_checkpoint() {
+        let path = std::env::temp_dir().join(format!(
+            "opendb-snapshot-mmap-isolation-{}",
+            std::process::id()
+        ));
+        if let Ok(wal_hint) = recovery::wal_path(&path) {
+            let _ = std::fs::remove_file(&wal_hint);
+        }
+        let _ = std::fs::remove_file(&path);
+
+        let mut writer = Storage::create(&path, 4).unwrap();
+        let wal = recovery::wal_path(&path).unwrap();
+        let base: BTreeMap<PageId, Page> = (2..10u64)
+            .map(|id| (id, Page::new(id, 6, vec![(id * 3) as u8; 128]).unwrap()))
+            .collect();
+        writer.commit_pages(&base, 10, 0).unwrap();
+        writer.checkpoint().unwrap();
+
+        // Include a live WAL mutation before taking the snapshot.
+        writer
+            .commit_pages(
+                &BTreeMap::from([(2, Page::new(2, 6, vec![0x11; 128]).unwrap())]),
+                10,
+                0,
+            )
+            .unwrap();
+
+        let reader = writer.read_snapshot().unwrap();
+        let snap_store = reader
+            .committed_mmap_store()
+            .expect("snapshot exposes WAL/before-image safe mmap store");
+
+        // Mutate the writer and checkpoint directly into the main DB while reader runs concurrently.
+        writer
+            .commit_pages(
+                &BTreeMap::from([
+                    (2, Page::new(2, 6, vec![0x99; 128]).unwrap()),
+                    (5, Page::new(5, 6, vec![0x77; 128]).unwrap()),
+                ]),
+                10,
+                0,
+            )
+            .unwrap();
+        writer.checkpoint().unwrap();
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let mut local = snap_store.clone();
+                std::thread::spawn(move || {
+                    assert_eq!(local.read_page(2).unwrap().payload, vec![0x11; 128]);
+                    assert_eq!(local.read_page(5).unwrap().payload, vec![15; 128]);
+                    local
+                        .with_point_page(5, |kind, payload| {
+                            assert_eq!(kind, 6);
+                            assert_eq!(payload, vec![15; 128].as_slice());
+                            Ok(())
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(writer.read_page(2).unwrap().payload, vec![0x99; 128]);
+        assert_eq!(writer.read_page(5).unwrap().payload, vec![0x77; 128]);
+
+        drop(snap_store);
+        drop(reader);
+        drop(writer);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&wal);
     }

@@ -1006,6 +1006,21 @@ impl ByteBTree {
         Ok(())
     }
 
+    pub fn contains(&self, store: &mut impl PageStore, key: &[u8], rid: RecordId) -> Result<bool> {
+        validate_key(key)?;
+        validate_rid(rid)?;
+        let state = self.anchor_state(store)?;
+        let LeafPath { leaf_id, .. } = self.leaf_for_with_path(store, state, Some((key, rid)))?;
+        let leaf = self.load_leaf(store, leaf_id)?;
+        let pos = leaf
+            .entries
+            .partition_point(|(ek, er)| cmp_composite(ek, *er, key, rid) == Ordering::Less);
+        Ok(matches!(
+            leaf.entries.get(pos),
+            Some((ek, er)) if ek.as_slice() == key && *er == rid
+        ))
+    }
+
     pub fn insert(&self, store: &mut impl PageStore, key: &[u8], rid: RecordId) -> Result<bool> {
         validate_key(key)?;
         validate_rid(rid)?;
@@ -1927,6 +1942,11 @@ mod tests {
             .write_owned_page(state.encode(tree.anchor).unwrap())
             .unwrap();
         assert_eq!(tree.check(&mut store).unwrap(), 41);
+        assert!(tree.contains(&mut store, &max_k, rid(1)).unwrap());
+        assert!(!tree.contains(&mut store, &max_k, rid(2)).unwrap());
+        assert!(!tree.contains(&mut store, b"absent", rid(1)).unwrap());
+        assert!(tree.delete(&mut store, &max_k, rid(1)).unwrap());
+        assert!(!tree.contains(&mut store, &max_k, rid(1)).unwrap());
 
         let _ = std::fs::remove_file(path);
     }

@@ -2,6 +2,7 @@
 mod analytics;
 mod backup;
 mod check;
+pub use check::{StorageStats, TableStorageStats};
 mod column_cache;
 mod freelist;
 mod hybrid;
@@ -58,6 +59,7 @@ pub struct OpenOptions {
     pub busy_timeout: std::time::Duration,
     pub encryption: Option<EncryptionKey>,
     pub sync_mode: SyncMode,
+    pub wal_checkpoint_bytes: Option<usize>,
 }
 
 impl OpenOptions {
@@ -95,6 +97,11 @@ impl OpenOptions {
         self
     }
 
+    pub fn wal_checkpoint_bytes(mut self, bytes: usize) -> Self {
+        self.wal_checkpoint_bytes = Some(bytes);
+        self
+    }
+
     fn resolved_cache_pages(&self) -> usize {
         self.cache_pages.unwrap_or(DEFAULT_PAGE_CACHE_PAGES)
     }
@@ -110,6 +117,9 @@ impl OpenOptions {
             .with_sync_mode(self.sync_mode);
         if let Some(key) = &self.encryption {
             opts = opts.with_encryption(key.clone());
+        }
+        if let Some(bytes) = self.wal_checkpoint_bytes {
+            opts = opts.with_wal_checkpoint_bytes(bytes);
         }
         opts
     }

@@ -6,6 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub(crate) fn wal_path(path: &Path) -> Result<PathBuf> {
@@ -62,13 +63,16 @@ pub(crate) fn remove_empty_wal(path: &Path) -> Result<()> {
 }
 
 pub(crate) struct WalState {
-    file: File,
+    file: Arc<File>,
     pub(crate) bytes: usize,
-    pages: HashMap<u64, u64>,
+    pages: Arc<HashMap<u64, u64>>,
 }
 impl WalState {
     pub(crate) fn contains_page(&self, id: u64) -> bool {
         self.pages.contains_key(&id)
+    }
+    pub(crate) fn shared_overlay(&self) -> (Arc<File>, Arc<HashMap<u64, u64>>) {
+        (Arc::clone(&self.file), Arc::clone(&self.pages))
     }
     pub(crate) fn snapshot_pages(
         &mut self,
@@ -141,9 +145,9 @@ fn prepare_wal_append<'a>(
             *directory_synced = true;
         }
         *state = Some(WalState {
-            file: wal,
+            file: Arc::new(wal),
             bytes: 0,
-            pages: HashMap::new(),
+            pages: Arc::new(HashMap::new()),
         });
     }
     let state = state.as_mut().expect("WAL initialized");
@@ -163,7 +167,7 @@ fn prepare_wal_append<'a>(
             "WAL size changed while database is open".into(),
         ));
     }
-    state.file.seek(SeekFrom::Start(state.bytes as u64))?;
+    (&*state.file).seek(SeekFrom::Start(state.bytes as u64))?;
     point("before_wal_write")?;
     Ok((state, header, target_len))
 }
@@ -180,10 +184,9 @@ fn finish_wal_append(
     point("after_wal_sync")?;
     let images =
         state.bytes + header_len + opendb_wal::ENVELOPE_SIZE + opendb_wal::PAGE_IMAGES_OFFSET;
+    let pages = Arc::make_mut(&mut state.pages);
     for (index, id) in page_ids.into_iter().enumerate() {
-        state
-            .pages
-            .insert(id, (images + index * (8 + PAGE_SIZE) + 8) as u64);
+        pages.insert(id, (images + index * (8 + PAGE_SIZE) + 8) as u64);
     }
     state.bytes = target_len;
     Ok(())
@@ -204,17 +207,17 @@ pub(crate) fn append(
         prepare_wal_append(path, state, base, bytes.len(), directory_synced)?;
     #[cfg(test)]
     {
-        state.file.write_all(&header)?;
-        state.file.write_all(&bytes[..bytes.len() / 2])?;
+        (&*state.file).write_all(&header)?;
+        (&*state.file).write_all(&bytes[..bytes.len() / 2])?;
         point("mid_wal_write")?;
-        state.file.write_all(&bytes[bytes.len() / 2..])?;
+        (&*state.file).write_all(&bytes[bytes.len() / 2..])?;
     }
     #[cfg(not(test))]
     {
         if !header.is_empty() {
-            state.file.write_all(&header)?;
+            (&*state.file).write_all(&header)?;
         }
-        state.file.write_all(bytes)?;
+        (&*state.file).write_all(bytes)?;
     }
     finish_wal_append(state, page_ids, header.len(), target_len, sync_mode)
 }
@@ -237,7 +240,7 @@ pub(crate) fn append_streamed(
         prepare_wal_append(path, state, base, frame_bytes, directory_synced)?;
     let header_len = header.len();
     {
-        let mut writer = BufWriter::with_capacity(256 * 1024, &mut state.file);
+        let mut writer = BufWriter::with_capacity(256 * 1024, &*state.file);
         if !header.is_empty() {
             writer.write_all(&header)?;
         }
@@ -272,7 +275,7 @@ pub(crate) fn checkpoint(
     };
     merge_and_apply_stream(
         file,
-        &mut state.file,
+        &state.file,
         Some((state.bytes, expected)),
         cipher,
         apply_sync,
@@ -331,7 +334,7 @@ pub(crate) fn recover_with_cipher(
         false
     };
     if is_stream {
-        merge_and_apply_stream(file, &mut wal, None, cipher, crate::SyncMode::Full)?;
+        merge_and_apply_stream(file, &wal, None, cipher, crate::SyncMode::Full)?;
     } else {
         let bytes = read_wal(&mut wal)?;
         if let Some(batch) = opendb_wal::decode(&bytes)? {
@@ -349,7 +352,7 @@ pub(crate) fn recover_with_cipher(
 /// each page's newest committed image directly from WAL offsets.
 fn merge_and_apply_stream(
     file: &mut File,
-    wal: &mut File,
+    mut wal: &File,
     expected_live: Option<(usize, &Header)>,
     cipher: Option<&crate::crypto::PageCipher>,
     sync_mode: crate::SyncMode,
@@ -373,7 +376,7 @@ fn merge_and_apply_stream(
     let mut seen: HashSet<u64> = HashSet::new();
 
     let scanned = {
-        let mut reader = BufReader::with_capacity(256 * 1024, &mut *wal);
+        let mut reader = BufReader::with_capacity(256 * 1024, wal);
         opendb_wal::scan_stream(
             &mut reader,
             file_len,
@@ -517,23 +520,23 @@ fn merge_and_apply_stream(
     )
 }
 
-fn read_wal_page_at(wal: &mut File, offset: u64, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
-    #[cfg(any(unix, windows))]
-    {
-        crate::read_exact_at_file(wal, out, offset)?;
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        wal.seek(SeekFrom::Start(offset))?;
-        wal.read_exact(out)?;
-    }
+#[cfg(not(any(unix, windows)))]
+fn read_wal_page_at(mut wal: &File, offset: u64, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
+    wal.seek(SeekFrom::Start(offset))?;
+    wal.read_exact(out)?;
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn read_wal_page_at(wal: &File, offset: u64, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
+    crate::read_exact_at_file(wal, out, offset)?;
     Ok(())
 }
 
 #[cfg(test)]
 fn apply_stream_offsets(
     file: &mut File,
-    wal: &mut File,
+    wal: &File,
     pages: &BTreeMap<u64, u64>,
     header_slot: u64,
     header: &[u8; PAGE_SIZE],
@@ -554,7 +557,7 @@ fn apply_stream_offsets(
 #[cfg(not(test))]
 fn apply_stream_offsets(
     file: &mut File,
-    wal: &mut File,
+    wal: &File,
     pages: &BTreeMap<u64, u64>,
     header_slot: u64,
     header: &[u8; PAGE_SIZE],

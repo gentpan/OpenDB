@@ -285,3 +285,66 @@ fn repeated_overflow_updates_and_deletes_reclaim_pages() {
     );
     reopened.check().unwrap();
 }
+
+#[test]
+fn storage_stats_and_multi_index_check_cover_heap_overflow_and_indexes() {
+    let f = Fixture::new();
+    let mut db = Database::create(&f.0).unwrap();
+    db.execute(
+        "CREATE TABLE items (
+            id INTEGER PRIMARY KEY,
+            code TEXT NOT NULL,
+            tag TEXT,
+            body TEXT NOT NULL,
+            ts INTEGER NOT NULL
+        )",
+        &[],
+    )
+    .unwrap();
+    db.execute("CREATE UNIQUE INDEX idx_items_code ON items(code)", &[])
+        .unwrap();
+    db.execute("CREATE UNIQUE INDEX idx_items_tag ON items(tag)", &[])
+        .unwrap();
+    db.execute("CREATE INDEX idx_items_ts ON items(tag, ts)", &[])
+        .unwrap();
+
+    for i in 0..80i64 {
+        let big = format!("{i:04}-{}", "z".repeat(6000));
+        let tag = if i % 4 == 0 {
+            Value::Null
+        } else {
+            Value::Text(format!("tag-{}", i))
+        };
+        db.execute(
+            "INSERT INTO items(id, code, tag, body, ts) VALUES(?, ?, ?, ?, ?)",
+            &[
+                Value::Integer(i + 1),
+                Value::Text(format!("code-{}", i)),
+                tag,
+                Value::Text(big),
+                Value::Integer(1_700_000_000 + i),
+            ],
+        )
+        .unwrap();
+    }
+
+    // Multiple NULLs in a UNIQUE index are permitted and must pass deep check.
+    db.check().unwrap();
+    // Active WAL must expose wal_bytes and valid storage_stats even before checkpoint.
+    let stats_wal = db.storage_stats().unwrap();
+    assert!(stats_wal.wal_bytes > 0);
+    let items = stats_wal
+        .tables
+        .iter()
+        .find(|t| t.name == "items")
+        .expect("items table stats");
+    assert!(items.heap_pages > 0);
+    assert!(items.overflow_pages >= 80);
+    assert!(items.pk_pages > 0);
+    assert!(items.secondary_index_pages >= 6);
+
+    db.execute("DELETE FROM items WHERE id <= 20", &[]).unwrap();
+    db.check().unwrap();
+    let after_del = db.storage_stats().unwrap();
+    assert!(after_del.freelist_pages >= 20);
+}

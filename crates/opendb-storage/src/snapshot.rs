@@ -2,14 +2,14 @@
 //! checkpointing; the sole writer and all OS durability boundaries are unchanged.
 use super::*;
 use std::sync::{
-    Arc, Mutex, Weak,
+    Arc, RwLock, Weak,
     atomic::{AtomicBool, Ordering},
 };
 const MAX_RETAINED_PAGES: usize = 65536;
 pub(crate) struct ReadView {
     limit: u64,
-    pages: Mutex<BTreeMap<PageId, Arc<Page>>>,
-    valid: AtomicBool,
+    pub(crate) pages: RwLock<BTreeMap<PageId, Arc<Page>>>,
+    pub(crate) valid: AtomicBool,
     max_pages: usize,
 }
 impl Storage {
@@ -37,7 +37,7 @@ impl Storage {
             }
             let view = Arc::new(ReadView {
                 limit: self.header.page_count,
-                pages: Mutex::new(BTreeMap::new()),
+                pages: RwLock::new(BTreeMap::new()),
                 valid: AtomicBool::new(true),
                 max_pages,
             });
@@ -66,6 +66,9 @@ impl Storage {
             if self.readers.len() >= 8 {
                 return Err(Error::Invalid("too many read snapshots".into()));
             }
+            if self.cipher.is_none() && self.mmap.is_none() {
+                self.remap_committed();
+            }
             let pages = if let Some(wal) = &mut self.wal {
                 wal.snapshot_pages(self.cipher.as_deref())?
             } else {
@@ -78,7 +81,7 @@ impl Storage {
             }
             let view = Arc::new(ReadView {
                 limit: self.header.page_count,
-                pages: Mutex::new(pages),
+                pages: RwLock::new(pages),
                 valid: AtomicBool::new(true),
                 max_pages,
             });
@@ -92,6 +95,11 @@ impl Storage {
                 self.wal_path.clone(),
                 self.cipher.clone(),
             );
+            reader.mmap = if self.cipher.is_none() {
+                self.mmap.clone()
+            } else {
+                None
+            };
             reader.read_view = Some(view.clone());
             self.readers.push(Arc::downgrade(&view));
             Ok(reader)
@@ -138,7 +146,7 @@ impl Storage {
                 if id >= reader.limit || !reader.valid.load(Ordering::Acquire) {
                     continue;
                 }
-                let mut pages = match reader.pages.lock() {
+                let mut pages = match reader.pages.write() {
                     Ok(p) => p,
                     Err(p) => {
                         reader.valid.store(false, Ordering::Release);
@@ -172,7 +180,7 @@ impl Storage {
         };
         let pages = view
             .pages
-            .lock()
+            .read()
             .map_err(|_| Error::Invalid("snapshot retention mutex poisoned".into()))?;
         if !view.valid.load(Ordering::Acquire) {
             return Err(Error::Invalid(
@@ -187,6 +195,16 @@ impl Storage {
                 .get((id - 2) as usize)
                 .ok_or_else(|| Error::Corrupt(format!("missing in-memory page {id}")))?;
             return Ok(Some(page.as_ref().clone()));
+        }
+        if let Some(mmap) = &self.mmap
+            && let Some(res) = mmap.validated_payload(id)
+        {
+            let (kind, payload) = res?;
+            return Ok(Some(Page {
+                id,
+                kind,
+                payload: payload.to_vec(),
+            }));
         }
         let mut bytes = [0; PAGE_SIZE];
         #[cfg(any(unix, windows))]

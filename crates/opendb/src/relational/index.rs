@@ -9,7 +9,10 @@ use super::{
 };
 use crate::{Column, PageId, PageStore, RecordId, Schema};
 use opendb_index::{BTree, ByteBTree};
-use std::{collections::HashSet, ops::Bound};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::Bound,
+};
 
 pub(crate) const INDEX_META: &str = "__opendb_sql_indexes";
 pub(crate) const INDEX_FEATURE: u64 = 64;
@@ -1671,11 +1674,18 @@ impl Database {
         let definitions = engine.indexes(None)?;
         let mut physical = HashSet::new();
         let mut compact_anchors = HashSet::new();
+        let mut compact_by_table: BTreeMap<String, Vec<IndexDef>> = BTreeMap::new();
         for index in definitions {
             match &index.storage {
                 IndexStorage::Compact { anchor } => {
                     if !compact_anchors.insert(*anchor) {
                         return Err(err("index physical ownership overlap"));
+                    }
+                    if deep {
+                        compact_by_table
+                            .entry(index.table.clone())
+                            .or_default()
+                            .push(index);
                     }
                 }
                 IndexStorage::Legacy {
@@ -1690,73 +1700,9 @@ impl Database {
                             return Err(err("index physical ownership overlap"));
                         }
                     }
-                }
-            }
-            if !deep {
-                continue;
-            }
-
-            let entry_count = match &index.storage {
-                IndexStorage::Compact { anchor } => {
-                    let tree = ByteBTree { anchor: *anchor };
-                    let tree_count = engine.db.read(|v| tree.check(v))?;
-                    let mut observed = 0u64;
-                    let mut cursor = tree.range_cursor(Bound::Unbounded, Bound::Unbounded);
-                    let mut prev_short_key: Option<Vec<u8>> = None;
-                    let mut prev_long_key: Option<Vec<u8>> = None;
-                    let mut same_long_canons: HashSet<Vec<u8>> = HashSet::new();
-                    loop {
-                        let batch = engine.db.read(|v| cursor.next_batch(v, 128))?;
-                        if batch.is_empty() {
-                            break;
-                        }
-                        for (key_bytes, target) in batch {
-                            engine.budget.step()?;
-                            observed += 1;
-                            let values = engine
-                                .db
-                                .get(&index.table, target)?
-                                .ok_or_else(|| err("index target not live"))?;
-                            let selected = selected_values(&index.columns, &values);
-                            let (actual_key, is_long) =
-                                encode_compact_key(index.ordered, &selected)?;
-                            if actual_key != key_bytes || !engine.index_applies(&index, &values)? {
-                                return Err(err("index entry inconsistent with source"));
-                            }
-                            if index.unique
-                                && !index.columns.iter().any(|i| values[*i] == Value::Null)
-                            {
-                                if !is_long {
-                                    if prev_short_key.as_ref() == Some(&key_bytes) {
-                                        return Err(err("duplicate unique index key"));
-                                    }
-                                    prev_short_key = Some(key_bytes);
-                                    prev_long_key = None;
-                                    same_long_canons.clear();
-                                } else {
-                                    let full = key(&selected)?;
-                                    if prev_long_key.as_ref() != Some(&key_bytes) {
-                                        same_long_canons.clear();
-                                        prev_long_key = Some(key_bytes);
-                                    }
-                                    prev_short_key = None;
-                                    if !same_long_canons.insert(full) {
-                                        return Err(err("duplicate unique index key"));
-                                    }
-                                }
-                            }
-                        }
+                    if !deep {
+                        continue;
                     }
-                    if observed != tree_count {
-                        return Err(err("compact index count mismatch"));
-                    }
-                    observed
-                }
-                IndexStorage::Legacy {
-                    buckets,
-                    prefixes,
-                    entries,
-                } => {
                     let mut prefix_count = 0u64;
                     let mut entry_count = 0u64;
                     let mut bucket_cursor = buckets.heap().cursor();
@@ -1873,71 +1819,346 @@ impl Database {
                     {
                         return Err(err("unreachable physical index records"));
                     }
-                    entry_count
-                }
-            };
 
-            let source = engine.db.active_catalog().table(&index.table)?.clone();
-            let mut expected = 0u64;
-            if index.unique || source.analytics.is_none() {
-                let mut cursor = source.heap().cursor();
-                loop {
-                    let rows = engine.db.read(|v| cursor.next_batch(v, 128))?;
-                    if rows.is_empty() {
-                        break;
-                    }
-                    for (id, bytes) in rows {
-                        engine.budget.step()?;
-                        let values = crate::decode_table_row(&source, &bytes)?;
-                        if !engine.index_applies(&index, &values)? {
-                            continue;
-                        }
-                        expected += 1;
-                        let _ = id;
-                    }
-                }
-            }
-            if index.unique
-                && let Some(analytics) = &source.analytics
-            {
-                if index.predicate.is_none() {
-                    expected += analytics.cold_live_rows;
-                } else {
-                    let manifest = engine.db.load_analytics_manifest(&source)?;
-                    for leaf in &manifest.leaves {
-                        for seg in &leaf.segments {
-                            let (batch, bitmap) = engine.db.read(|view| {
-                                let batch = seg.segment.load(view)?;
-                                let bitmap = if seg.del_page != 0 {
-                                    Some(opendb_column::DeletionBitmap::decode(
-                                        &view.read_page(seg.del_page)?,
-                                        source.id,
-                                        seg.segment_id,
-                                    )?)
-                                } else {
-                                    None
-                                };
-                                Ok((batch, bitmap))
-                            })?;
-                            for row_idx in 0..batch.row_count() {
-                                if bitmap.as_ref().is_some_and(|b| b.is_deleted(row_idx)) {
+                    let source = engine.db.active_catalog().table(&index.table)?.clone();
+                    let mut expected = 0u64;
+                    if index.unique || source.analytics.is_none() {
+                        let mut cursor = source.heap().cursor();
+                        loop {
+                            let rows = engine.db.read(|v| cursor.next_batch(v, 128))?;
+                            if rows.is_empty() {
+                                break;
+                            }
+                            for (id, bytes) in rows {
+                                engine.budget.step()?;
+                                let values = crate::decode_table_row(&source, &bytes)?;
+                                if !engine.index_applies(&index, &values)? {
                                     continue;
                                 }
-                                engine.budget.step()?;
-                                let values = batch.row(row_idx)?;
-                                if engine.index_applies(&index, &values)? {
-                                    expected += 1;
+                                expected += 1;
+                                let _ = id;
+                            }
+                        }
+                    }
+                    if index.unique
+                        && let Some(analytics) = &source.analytics
+                    {
+                        if index.predicate.is_none() {
+                            expected += analytics.cold_live_rows;
+                        } else {
+                            let manifest = engine.db.load_analytics_manifest(&source)?;
+                            for leaf in &manifest.leaves {
+                                for seg in &leaf.segments {
+                                    let (batch, bitmap) = engine.db.read(|view| {
+                                        let batch = seg.segment.load(view)?;
+                                        let bitmap = if seg.del_page != 0 {
+                                            Some(opendb_column::DeletionBitmap::decode(
+                                                &view.read_page(seg.del_page)?,
+                                                source.id,
+                                                seg.segment_id,
+                                            )?)
+                                        } else {
+                                            None
+                                        };
+                                        Ok((batch, bitmap))
+                                    })?;
+                                    for row_idx in 0..batch.row_count() {
+                                        if bitmap.as_ref().is_some_and(|b| b.is_deleted(row_idx)) {
+                                            continue;
+                                        }
+                                        engine.budget.step()?;
+                                        let values = batch.row(row_idx)?;
+                                        if engine.index_applies(&index, &values)? {
+                                            expected += 1;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    if expected != entry_count {
+                        return Err(err("index/source row count mismatch"));
+                    }
                 }
             }
-            if expected != entry_count {
-                return Err(err("index/source row count mismatch"));
+        }
+
+        if !deep || compact_by_table.is_empty() {
+            return Ok(());
+        }
+
+        for (table_name, group) in compact_by_table {
+            let source = engine.db.active_catalog().table(&table_name)?.clone();
+            let trees: Vec<ByteBTree> = group
+                .iter()
+                .map(|idx| match &idx.storage {
+                    IndexStorage::Compact { anchor } => ByteBTree { anchor: *anchor },
+                    IndexStorage::Legacy { .. } => unreachable!(),
+                })
+                .collect();
+            let mut tree_counts = Vec::with_capacity(trees.len());
+
+            for (pos, index) in group.iter().enumerate() {
+                let tree = &trees[pos];
+                let tree_count = engine.db.read(|view| {
+                    if view.changes.pages.is_empty()
+                        && let Some(mut mmap) = view.storage.committed_mmap_store()
+                    {
+                        tree.check(&mut mmap)
+                    } else {
+                        tree.check(view)
+                    }
+                })?;
+                if !index.unique && source.analytics.is_some() {
+                    if tree_count != 0 {
+                        return Err(err("index/source row count mismatch"));
+                    }
+                    tree_counts.push(tree_count);
+                    continue;
+                }
+                if index.unique {
+                    let mut observed = 0u64;
+                    let mut cursor = tree.range_cursor(Bound::Unbounded, Bound::Unbounded);
+                    let mut prev: Option<(Vec<u8>, RecordId)> = None;
+                    let mut prev_checked = false;
+                    let mut same_key_canons: HashSet<Vec<u8>> = HashSet::new();
+                    loop {
+                        let batch = engine.db.read(|view| {
+                            if view.changes.pages.is_empty()
+                                && let Some(mut mmap) = view.storage.committed_mmap_store()
+                            {
+                                cursor.next_batch(&mut mmap, 256)
+                            } else {
+                                cursor.next_batch(view, 256)
+                            }
+                        })?;
+                        if batch.is_empty() {
+                            break;
+                        }
+                        for (key_bytes, target) in batch {
+                            engine.budget.step()?;
+                            observed += 1;
+                            if let Some((pk, prid)) = &prev
+                                && pk == &key_bytes
+                            {
+                                if !prev_checked {
+                                    let prev_vals = engine
+                                        .db
+                                        .get(&index.table, *prid)?
+                                        .ok_or_else(|| err("index target not live"))?;
+                                    if !index.columns.iter().any(|i| prev_vals[*i] == Value::Null) {
+                                        let prev_sel = selected_values(&index.columns, &prev_vals);
+                                        same_key_canons.insert(key(&prev_sel)?);
+                                    }
+                                    prev_checked = true;
+                                }
+                                let values = engine
+                                    .db
+                                    .get(&index.table, target)?
+                                    .ok_or_else(|| err("index target not live"))?;
+                                if !index.columns.iter().any(|i| values[*i] == Value::Null) {
+                                    let selected = selected_values(&index.columns, &values);
+                                    if !same_key_canons.insert(key(&selected)?) {
+                                        return Err(err("duplicate unique index key"));
+                                    }
+                                }
+                            } else {
+                                prev = Some((key_bytes, target));
+                                prev_checked = false;
+                                same_key_canons.clear();
+                            }
+                        }
+                    }
+                    if observed != tree_count {
+                        return Err(err("compact index count mismatch"));
+                    }
+                }
+                tree_counts.push(tree_count);
+            }
+
+            let mut expected = vec![0u64; group.len()];
+            let need_heap = group
+                .iter()
+                .any(|idx| idx.unique || source.analytics.is_none());
+            if need_heap {
+                let mut cursor = source.heap().cursor();
+                loop {
+                    let rows = engine.db.read(|view| {
+                        if view.changes.pages.is_empty()
+                            && let Some(mut mmap) = view.storage.committed_mmap_store()
+                        {
+                            cursor.next_batch(&mut mmap, 256)
+                        } else {
+                            cursor.next_batch(view, 256)
+                        }
+                    })?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    let mut checks: Vec<(usize, Vec<u8>, RecordId)> = Vec::new();
+                    for (id, bytes) in rows {
+                        engine.budget.step()?;
+                        let values = crate::decode_table_row(&source, &bytes)?;
+                        for (pos, idx) in group.iter().enumerate() {
+                            if !idx.unique && source.analytics.is_some() {
+                                continue;
+                            }
+                            if !engine.index_applies(idx, &values)? {
+                                continue;
+                            }
+                            let selected = selected_values(&idx.columns, &values);
+                            let (actual_key, _) = encode_compact_key(idx.ordered, &selected)?;
+                            checks.push((pos, actual_key, id));
+                            expected[pos] += 1;
+                        }
+                    }
+                    if !checks.is_empty() {
+                        engine.db.read(|view| {
+                            if view.changes.pages.is_empty()
+                                && let Some(mut mmap) = view.storage.committed_mmap_store()
+                            {
+                                for (pos, key_bytes, rid) in &checks {
+                                    if !trees[*pos].contains(&mut mmap, key_bytes, *rid)? {
+                                        return Err(err("index entry inconsistent with source"));
+                                    }
+                                }
+                            } else {
+                                for (pos, key_bytes, rid) in &checks {
+                                    if !trees[*pos].contains(view, key_bytes, *rid)? {
+                                        return Err(err("index entry inconsistent with source"));
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+
+            if source.analytics.is_some() && group.iter().any(|idx| idx.unique) {
+                let manifest = engine.db.load_analytics_manifest(&source)?;
+                for leaf in &manifest.leaves {
+                    for seg in &leaf.segments {
+                        let (batch, bitmap) = engine.db.read(|view| {
+                            let batch = seg.segment.load(view)?;
+                            let bitmap = if seg.del_page != 0 {
+                                Some(opendb_column::DeletionBitmap::decode(
+                                    &view.read_page(seg.del_page)?,
+                                    source.id,
+                                    seg.segment_id,
+                                )?)
+                            } else {
+                                None
+                            };
+                            Ok((batch, bitmap))
+                        })?;
+                        let mut checks: Vec<(usize, Vec<u8>, RecordId)> = Vec::new();
+                        for row_idx in 0..batch.row_count() {
+                            if bitmap.as_ref().is_some_and(|b| b.is_deleted(row_idx)) {
+                                continue;
+                            }
+                            engine.budget.step()?;
+                            let values = batch.row(row_idx)?;
+                            let rid = crate::analytics::cold_record_id(seg.segment_id, row_idx);
+                            for (pos, idx) in group.iter().enumerate() {
+                                if !idx.unique {
+                                    continue;
+                                }
+                                if !engine.index_applies(idx, &values)? {
+                                    continue;
+                                }
+                                let selected = selected_values(&idx.columns, &values);
+                                let (actual_key, _) = encode_compact_key(idx.ordered, &selected)?;
+                                checks.push((pos, actual_key, rid));
+                                expected[pos] += 1;
+                            }
+                        }
+                        if !checks.is_empty() {
+                            engine.db.read(|view| {
+                                if view.changes.pages.is_empty()
+                                    && let Some(mut mmap) = view.storage.committed_mmap_store()
+                                {
+                                    for (pos, key_bytes, rid) in &checks {
+                                        if !trees[*pos].contains(&mut mmap, key_bytes, *rid)? {
+                                            return Err(err(
+                                                "index entry inconsistent with source",
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    for (pos, key_bytes, rid) in &checks {
+                                        if !trees[*pos].contains(view, key_bytes, *rid)? {
+                                            return Err(err(
+                                                "index entry inconsistent with source",
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                        }
+                    }
+                }
+            }
+
+            for (pos, count) in tree_counts.iter().enumerate() {
+                if expected[pos] != *count {
+                    return Err(err("index/source row count mismatch"));
+                }
             }
         }
         Ok(())
+    }
+}
+
+pub(crate) fn index_pages_by_table(db: &mut Database) -> Result<HashMap<String, u64>> {
+    if !db.has_sql_indexes() {
+        return Ok(HashMap::new());
+    }
+    let defs = {
+        let cancel = CancellationToken::new();
+        let mut engine = Engine::new(db, &[], QueryOptions::default(), cancel);
+        engine.indexes(None)?
+    };
+    let mut totals: HashMap<String, u64> = HashMap::new();
+    db.read(|view| {
+        if view.changes.pages.is_empty()
+            && let Some(mut mmap) = view.storage.committed_mmap_store()
+        {
+            for def in &defs {
+                let pages = count_index_pages(&mut mmap, def)?;
+                *totals.entry(def.table.clone()).or_insert(0) += pages;
+            }
+        } else {
+            for def in &defs {
+                let pages = count_index_pages(view, def)?;
+                *totals.entry(def.table.clone()).or_insert(0) += pages;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(totals)
+}
+
+fn count_index_pages(store: &mut impl PageStore, def: &IndexDef) -> Result<u64> {
+    match &def.storage {
+        IndexStorage::Compact { anchor } => {
+            Ok(ByteBTree { anchor: *anchor }.collect_pages(store)?.len() as u64)
+        }
+        IndexStorage::Legacy {
+            buckets,
+            prefixes,
+            entries,
+        } => {
+            let mut sum = 0u64;
+            for tbl in [buckets, prefixes, entries] {
+                sum += tbl.heap().collect_pages(store)?.len() as u64;
+                if let Some(pk) = &tbl.primary_key {
+                    sum += BTree { anchor: pk.anchor }.collect_pages(store)?.len() as u64;
+                }
+            }
+            Ok(sum)
+        }
     }
 }
 

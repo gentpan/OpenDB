@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::time::Duration;
 
-const USAGE: &str = "usage: opendb [path|:memory:] [-c <SQL>] [--mode box|table|csv|json|ndjson|markdown|line] [--passphrase <p>] [--busy-timeout <ms>] | opendb <create|info|check|checkpoint> <file.odb> | opendb backup <source.odb> <target.odb> | opendb vacuum <file.odb> [<target.odb>] [--passphrase <p>] [--busy-timeout <ms>] | opendb rekey <file.odb> [--passphrase <old>] (--new-passphrase <new> | --plaintext) [--busy-timeout <ms>] | opendb export <source.odb> <target> [--format sql|parquet|csv] [--dialect sqlite|mysql|postgres] [--passphrase <p>] [--busy-timeout <ms>] | opendb migrate <source> [<target.odb>] [--from auto|sqlite|mysql|postgres|duckdb|parquet] [--dry-run] [--verify] [--compact-analytics] [--tables a,b] [--where <expr>] [--batch-size N] [--no-indexes] [--no-views] [--no-sequences] [--passphrase <p>] [--busy-timeout <ms>] | opendb serve <file.odb|:memory:> [--host 127.0.0.1] [--port 5432] [--password <pw>] | opendb <sql|stream> <file.odb> <SQL|-> [--spill (stream only)]";
+const USAGE: &str = "usage: opendb [path|:memory:] [-c <SQL>] [--mode box|table|csv|json|ndjson|markdown|line] [--passphrase <p>] [--busy-timeout <ms>] | opendb <create|info|check|checkpoint> <file.odb> | opendb stats <file.odb> [--json] [--passphrase <p>] [--busy-timeout <ms>] | opendb backup <source.odb> <target.odb> | opendb vacuum <file.odb> [<target.odb>] [--passphrase <p>] [--busy-timeout <ms>] | opendb rekey <file.odb> [--passphrase <old>] (--new-passphrase <new> | --plaintext) [--busy-timeout <ms>] | opendb export <source.odb> <target> [--format sql|parquet|csv] [--dialect sqlite|mysql|postgres] [--passphrase <p>] [--busy-timeout <ms>] | opendb migrate <source> [<target.odb>] [--from auto|sqlite|mysql|postgres|duckdb|parquet] [--dry-run] [--verify] [--compact-analytics] [--tables a,b] [--where <expr>] [--batch-size N] [--no-indexes] [--no-views] [--no-sequences] [--passphrase <p>] [--busy-timeout <ms>] | opendb serve <file.odb|:memory:> [--host 127.0.0.1] [--port 5432] [--password <pw>] | opendb <sql|stream> <file.odb> <SQL|-> [--spill (stream only)]";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HELP: &str = "\
 An embedded HTAP SQL database
@@ -24,6 +24,7 @@ Commands:
   sql <file.odb> <SQL|->                  Run one statement and print JSON
   stream <file.odb> <SQL|-> [--spill]      Stream a SELECT as newline-delimited JSON
   info <file.odb>                        Show database metadata
+  stats <file.odb> [--json]              Inspect page-kind and per-table space usage
   check <file.odb>                       Verify database integrity
   checkpoint <file.odb>                  Checkpoint committed writes
   backup <source.odb> <target.odb>        Create a consistent backup
@@ -719,6 +720,148 @@ fn run_legacy(raw: Vec<OsString>) -> Result<()> {
     db.close()
 }
 
+fn page_kind_name(kind: u16) -> &'static str {
+    match kind {
+        1 => "heap",
+        2 => "catalog",
+        3 => "pk_leaf",
+        4 => "pk_internal",
+        5 => "pk_anchor",
+        6 => "col_data",
+        7 => "col_manifest",
+        8 => "snapshot_manifest",
+        9 => "freelist_dir",
+        10 => "del_bitmap",
+        11 => "analytics_manifest",
+        12 => "overflow",
+        13 => "ix_leaf",
+        14 => "ix_internal",
+        15 => "ix_anchor",
+        _ => "unknown",
+    }
+}
+
+fn run_stats(raw: Vec<OsString>) -> Result<()> {
+    let mut args = raw.into_iter().skip(1);
+    let mut positional: Vec<OsString> = Vec::new();
+    let mut opts = repl::default_cli_open_options();
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        let s = arg
+            .to_str()
+            .ok_or_else(|| Error::Invalid("CLI arguments must be valid UTF-8".into()))?;
+        match s {
+            "--json" => json_out = true,
+            "--passphrase" => {
+                let val = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| Error::Invalid("--passphrase requires a value".into()))?;
+                opts = opts.passphrase(val);
+            }
+            "--busy-timeout" => {
+                let raw_ms = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| Error::Invalid("--busy-timeout requires ms".into()))?;
+                let ms: u64 = raw_ms
+                    .parse()
+                    .map_err(|_| Error::Invalid("invalid --busy-timeout integer".into()))?;
+                opts = opts.busy_timeout(Duration::from_millis(ms));
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::Invalid(format!(
+                    "unknown stats option '{other}'\n{USAGE}"
+                )));
+            }
+            _ => positional.push(arg),
+        }
+    }
+
+    if positional.len() != 1 {
+        return Err(Error::Invalid(USAGE.into()));
+    }
+    let mut db = Database::open_with_options(&positional[0], opts)?;
+    let stats = db.storage_stats()?;
+    db.close()?;
+
+    if json_out {
+        let kinds = stats
+            .kind_counts
+            .iter()
+            .map(|(k, v)| format!("\"{}\":{v}", page_kind_name(*k)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let tables = stats
+            .tables
+            .iter()
+            .map(|t| {
+                format!(
+                    "{{\"name\":{},\"heap_pages\":{},\"overflow_pages\":{},\"pk_pages\":{},\"analytics_pages\":{},\"secondary_index_pages\":{}}}",
+                    json_string(&t.name),
+                    t.heap_pages,
+                    t.overflow_pages,
+                    t.pk_pages,
+                    t.analytics_pages,
+                    t.secondary_index_pages
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "{{\"page_size\":{},\"page_count\":{},\"total_bytes\":{},\"wal_bytes\":{},\"freelist_pages\":{},\"kinds\":{{{kinds}}},\"tables\":[{tables}]}}",
+            stats.page_size,
+            stats.page_count,
+            stats.page_count.saturating_mul(stats.page_size as u64),
+            stats.wal_bytes,
+            stats.freelist_pages,
+        );
+        return Ok(());
+    }
+
+    let total_bytes = stats.page_count.saturating_mul(stats.page_size as u64);
+    let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+    let free_mb =
+        stats.freelist_pages.saturating_mul(stats.page_size as u64) as f64 / (1024.0 * 1024.0);
+    let wal_mb = stats.wal_bytes as f64 / (1024.0 * 1024.0);
+    println!(
+        "Pages: {} ({:.2} MiB, page_size={})  WAL: {:.2} MiB  Freelist: {} ({:.2} MiB)",
+        stats.page_count, total_mb, stats.page_size, wal_mb, stats.freelist_pages, free_mb
+    );
+    println!("Page kinds:");
+    for (kind, count) in &stats.kind_counts {
+        let mb = (*count).saturating_mul(stats.page_size as u64) as f64 / (1024.0 * 1024.0);
+        println!(
+            "  {:<18} {:>10} pages ({:.2} MiB)",
+            page_kind_name(*kind),
+            count,
+            mb
+        );
+    }
+    println!("Tables:");
+    for t in &stats.tables {
+        let sum = t.heap_pages
+            + t.overflow_pages
+            + t.pk_pages
+            + t.analytics_pages
+            + t.secondary_index_pages;
+        let mb = sum.saturating_mul(stats.page_size as u64) as f64 / (1024.0 * 1024.0);
+        println!(
+            "  {:<24} total={:>8} ({:.2} MiB)  heap={} overflow={} pk={} analytics={} ix={}",
+            t.name,
+            sum,
+            mb,
+            t.heap_pages,
+            t.overflow_pages,
+            t.pk_pages,
+            t.analytics_pages,
+            t.secondary_index_pages
+        );
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
     if raw.len() == 1 {
@@ -737,6 +880,9 @@ fn run() -> Result<()> {
     if let Some(first) = raw.first().and_then(|a| a.to_str()) {
         if first == "vacuum" {
             return run_vacuum(raw);
+        }
+        if first == "stats" {
+            return run_stats(raw);
         }
         if first == "rekey" {
             return run_rekey(raw);
